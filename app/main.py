@@ -28,7 +28,7 @@ from app.core.usage_stats import UsageStatsStore
 from app.core.usage_timer import snapshot_loop
 from app.core.log_store import LogStore, create_log_record
 from app.core.request_timing import begin_request_timing
-from app.routers import openai, claude, gemini, research
+from app.routers import openai, claude, gemini, research, videos
 from app.routers import responses as responses_router
 from app.routers import admin
 from app.routers import logs as logs_router
@@ -480,6 +480,9 @@ async def log_capture_middleware(request: Request, call_next):
 
 app.include_router(openai.router, prefix="/openai/v1")
 app.include_router(openai.router, prefix="/v1")  # 标准 OpenAI 路径，兼容 OpenClaw 等客户端
+
+app.include_router(videos.router, prefix="/openai/v1")
+app.include_router(videos.router, prefix="/v1")
 
 app.include_router(responses_router.router, prefix="/openai/v1")
 app.include_router(responses_router.router, prefix="/v1")

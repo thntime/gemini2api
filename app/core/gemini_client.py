@@ -167,6 +167,15 @@ def _bytes_received(cause: BaseException | None) -> int | None:
     return int(m.group(1)) if m else None
 
 
+class VideoGenerationError(RuntimeError):
+    """A categorized Gemini Web video-generation failure."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
 class GenerationTimedOut(TimeoutError):
     """我们自己把一个还在生成的回答掐断了（耗时已接近整个 POST 预算）。
 
@@ -1757,6 +1766,162 @@ def _build_model_header_thinking(model_name: str, session_uuid: str,
     }
 
 
+# ---------------------------------------------------------------------------
+# Gemini Web video generation (Veo) wire helpers.
+#
+# The web client selects the native "Videos" tool with inner[49] = 11 and
+# inner[55] = [[16]] (landscape) or [[17]] (portrait). The generated-video
+# card is the sparse JSPB field 60 of candidate[12]; its download URL is
+# session-bound and must be fetched with the Gemini cookies.
+# ---------------------------------------------------------------------------
+VIDEO_TOOL_MODE = 11
+VIDEO_CARD_FIELD = 60
+VIDEO_ASPECT_LANDSCAPE = 1
+VIDEO_ASPECT_PORTRAIT = 2
+VIDEO_POLL_INTERVAL = 10
+VIDEO_TIMEOUT = 600
+VIDEO_MAX_BYTES = 100 << 20
+VIDEO_PLACEHOLDER_RE = re.compile(r"https?://googleusercontent\.com/generated_video_content/\d+")
+VIDEO_LINK_RE = re.compile(r"https?://\S+")
+
+
+def _jspb_field(value, index: int):
+    """Read a zero-based JSPB field, including sparse maps keyed by 1-based numbers."""
+    if not isinstance(value, list) or index < 0:
+        return None
+    if index < len(value) and value[index] is not None and not isinstance(value[index], dict):
+        return value[index]
+    if value and isinstance(value[-1], dict):
+        return value[-1].get(str(index + 1))
+    return None
+
+
+def _trusted_media_url(raw: str) -> bool:
+    try:
+        parsed = urlsplit(str(raw or ""))
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower().rstrip(".")
+    return (
+        parsed.scheme == "https"
+        and not parsed.username
+        and not parsed.password
+        and (
+            host == "google.com"
+            or host.endswith(".google.com")
+            or host == "googleusercontent.com"
+            or host.endswith(".googleusercontent.com")
+        )
+    )
+
+
+def _parse_video_item(item) -> dict | None:
+    """Parse one generated-video item from the card.
+
+    Shape: [null, 2, "video.mp4", …, [thumb, download, …], …, "video/mp4",
+            …, [[[seconds, nanos], width, height]], …, size].
+    """
+    if not isinstance(item, list) or len(item) < 8:
+        return None
+    mime = ""
+    for value in item:
+        if isinstance(value, str) and value.startswith("video/"):
+            mime = value
+            break
+    urls = item[7]
+    if not mime or not isinstance(urls, list) or len(urls) < 2:
+        return None
+    download = urls[1]
+    if not isinstance(download, str) or not _trusted_media_url(download):
+        return None
+    video = {
+        "url": download,
+        "mime": mime,
+        "filename": item[2] if isinstance(item[2], str) else "",
+    }
+    if isinstance(urls[0], str) and _trusted_media_url(urls[0]):
+        video["thumbnail_url"] = urls[0]
+    for value in item[8:]:
+        if isinstance(value, list) and len(value) == 3:
+            duration, width, height = value
+            if isinstance(width, (int, float)) and isinstance(height, (int, float)):
+                video["width"], video["height"] = int(width), int(height)
+            if isinstance(duration, list) and len(duration) == 2:
+                seconds, nanos = duration
+                if isinstance(seconds, (int, float)) and isinstance(nanos, (int, float)):
+                    video["duration"] = float(seconds) + float(nanos) / 1e9
+        elif isinstance(value, (int, float)):
+            video["size_bytes"] = int(value)
+    return video
+
+
+def _extract_generated_videos(candidate) -> list[dict]:
+    card = _jspb_field(_jspb_field(candidate, 12), VIDEO_CARD_FIELD - 1)
+    if card is None:
+        return []
+    videos: list[dict] = []
+    seen: set[str] = set()
+
+    def walk(value):
+        if isinstance(value, list):
+            parsed = _parse_video_item(value)
+            if parsed is not None:
+                if parsed["url"] not in seen:
+                    seen.add(parsed["url"])
+                    videos.append(parsed)
+                return
+            for child in value:
+                walk(child)
+
+    walk(card)
+    return videos
+
+
+def _classify_video_reply(text: str) -> tuple[str, str] | None:
+    lower = (text or "").lower()
+    if any(
+        phrase in lower
+        for phrase in ("a lot of requests", "too many requests", "try again later", "try again in")
+    ):
+        return "quota_exceeded", "Gemini is temporarily refusing video generation (capacity); retry shortly"
+    if any(
+        phrase in lower
+        for phrase in ("limit resets", "reached your limit", "video limit", "usage limit")
+    ):
+        return "quota_exceeded", "Gemini video generation limit reached; wait for the limit to reset"
+    if any(
+        phrase in lower
+        for phrase in ("can't generate", "cannot generate", "can't create", "unable to generate", "can't help with")
+    ):
+        return "refused", "Gemini declined to generate this video"
+    return None
+
+
+def _safe_video_message(text: str) -> str:
+    text = VIDEO_LINK_RE.sub("", text or "").strip()
+    return text[:500]
+
+
+def _build_model_header_video(
+    model_name: str,
+    session_uuid: str,
+    thinking_level: int | None = None,
+    models: dict | None = None,
+) -> dict[str, str]:
+    """Thinking-style 17-field model header with the Videos tool feature flag."""
+    headers = _build_model_header_thinking(model_name, session_uuid, thinking_level, models)
+    if not headers:
+        return headers
+    try:
+        arr = json.loads(headers[MODEL_HEADER_KEY])
+    except (KeyError, TypeError, ValueError):
+        return headers
+    if isinstance(arr, list) and len(arr) > 8:
+        arr[8] = [4, 5, 6, 8, 16]
+        headers[MODEL_HEADER_KEY] = json.dumps(arr)
+    return headers
+
+
 MODELS_CACHE_FILE = Path("data/models_cache.json")
 
 # 生图/找图时模型回复文本里会带这种 googleusercontent 占位 URL（无实际意义，
@@ -3010,7 +3175,8 @@ class GeminiWebClient:
             logger.warning(f"Heartbeat error: {e}")
             return False
 
-    async def _batchexecute(self, rpc_id: str, payload_str: str) -> str | None:
+    async def _batchexecute(self, rpc_id: str, payload_str: str,
+                            source_path: str = "/app") -> str | None:
         """通用 batchexecute 调用，复用心跳的 URL params + headers 模板。
         成功返回响应文本，失败返回 None。payload_str 是已 json.dumps 的内层 payload。
         """
@@ -3028,7 +3194,7 @@ class GeminiWebClient:
                 "hl": "en",
                 "_reqid": str(_rand_reqid()),
                 "rt": "c",
-                "source-path": "/app",
+                "source-path": source_path,
             }
             cookies = self._get_cookies(BATCHEXECUTE_URL)
             headers = self._get_headers("POST", content_type="application/x-www-form-urlencoded")
@@ -3713,6 +3879,51 @@ class GeminiWebClient:
         outer = json.dumps([None, json.dumps(inner)])
         return outer, uuid_val
 
+    def _encode_payload_video(self, prompt: str, model: str,
+                              aspect: int = VIDEO_ASPECT_LANDSCAPE) -> tuple[str, str]:
+        """Build the StreamGenerate payload the Gemini /videos page sends."""
+        DEFAULT_METADATA = ["", "", "", None, None, None, None, None, None, ""]
+        mn = _model_number(model, self._model_table(), self.__dict__.get("_family_model"))
+        uuid_val = str(uuid.uuid4()).upper()
+
+        # The web client's video payload is the 99-field web-client inner array,
+        # not the 81-field chat array.
+        inner: list = [None] * 99
+        video_options: list = [None] * 7
+        video_options[6] = [[None, None, None, int(aspect)]]
+        message = [prompt]
+        message.extend([None] * (10 - len(message)))
+        message[1] = 0
+        message[6] = 0
+        message[9] = video_options
+        inner[0] = message
+        inner[1] = ["en"]
+        inner[2] = DEFAULT_METADATA
+        inner[6] = [1]
+        inner[7] = 1
+        inner[10] = 1
+        inner[11] = 0
+        inner[17] = [[0]]
+        inner[18] = 0
+        inner[27] = 1
+        inner[30] = [4, 16]
+        inner[41] = [1]
+        inner[45] = None                 # completion is read back from the saved conversation
+        inner[49] = VIDEO_TOOL_MODE
+        inner[53] = 0
+        tool_id = 17 if int(aspect) == VIDEO_ASPECT_PORTRAIT else 16
+        inner[55] = [[tool_id]]
+        inner[59] = uuid_val
+        inner[61] = []
+        inner[68] = 2
+        inner[79] = mn
+        inner[80] = 1
+        inner[91] = 0
+        inner[96] = 0
+        inner[98] = 1
+        outer = json.dumps([None, json.dumps(inner)])
+        return outer, uuid_val
+
     def _note_new_conversation(self, sent: str, observed) -> None:
         """刚观测到一个上游会话 id：是本服务新开的就交给名单回调（白名单清理的记录点，issue #23）。
 
@@ -4326,6 +4537,153 @@ class GeminiWebClient:
             logger.warning(f"[imagegen] 下载异常: {e}")
             return None
 
+    async def generate_video(
+        self,
+        prompt: str,
+        model: str,
+        aspect: int = VIDEO_ASPECT_LANDSCAPE,
+        poll_interval: float = VIDEO_POLL_INTERVAL,
+        timeout: float = VIDEO_TIMEOUT,
+    ) -> dict:
+        """Generate one Gemini Web video and return its MP4 bytes and metadata.
+
+        The prompt is submitted once with the native Videos tool; the saved
+        conversation is polled with hNvQHb until the video card appears, then
+        the MP4 is downloaded with the same Gemini session cookies.
+        """
+        await self._ensure_session_current()
+        if not self._session_token:
+            raise VideoGenerationError("upstream_error", "Gemini session token is unavailable")
+        # Video clients use names like sora-2 / veo-* / gemini-auto. Gemini Web's
+        # Videos tool still needs a model header from the account's model table;
+        # fall back to the contract pro model when the requested name is not a
+        # discovered Gemini Web model.
+        resolved = _resolve_model(model, self.__dict__.get("_family_model"))
+        if resolved not in self._model_table():
+            model = "gemini-pro"
+        payload, uuid_val = self._encode_payload_video(prompt, model, aspect)
+        form_data = {"at": self._session_token, "f.req": payload}
+        headers = self._get_headers("POST", content_type="application/x-www-form-urlencoded")
+        headers.update(_build_model_header_video(model, uuid_val, None, self._model_table()))
+        cookies = self._get_cookies(GENERATE_URL)
+        try:
+            resp = await self._http.post(
+                GENERATE_URL, data=form_data, cookies=cookies, headers=headers, timeout=300,
+            )
+        except Exception as e:
+            raise VideoGenerationError("upstream_error", f"Gemini video request failed: {e}") from e
+        self._cookie_jar.update_from_response(resp)
+        if resp.status_code >= 400:
+            raise VideoGenerationError(
+                "upstream_error", f"Gemini video request returned HTTP {resp.status_code}"
+            )
+
+        result = self._parse_output(resp.text)
+        conversation_id = result.get("conversation_id") or ""
+        text = VIDEO_PLACEHOLDER_RE.sub("", result.get("text") or "").strip()
+        videos = result.get("videos") or []
+        if not videos:
+            refusal = _classify_video_reply(text)
+            if refusal:
+                raise VideoGenerationError(refusal[0], refusal[1])
+            if not conversation_id:
+                raise VideoGenerationError(
+                    "no_video", "Gemini returned neither a video nor a conversation to poll"
+                )
+            videos = await self._wait_for_video(conversation_id, poll_interval, timeout)
+        video = videos[0]
+        data = await self._download_generated_video(video["url"])
+        return {
+            "data": data,
+            "mime": video.get("mime") or "video/mp4",
+            "width": video.get("width"),
+            "height": video.get("height"),
+            "duration": video.get("duration") or 0,
+            "conversation_id": conversation_id,
+            "text": _safe_video_message(text),
+        }
+
+    async def _wait_for_video(
+        self, conversation_id: str, poll_interval: float, timeout: float
+    ) -> list[dict]:
+        deadline = time.monotonic() + max(1.0, float(timeout))
+        interval = max(0.05, float(poll_interval))
+        while time.monotonic() < deadline:
+            await asyncio.sleep(min(interval, max(0.0, deadline - time.monotonic())))
+            raw = await self._batchexecute(
+                "hNvQHb",
+                json.dumps([conversation_id, 10, None, 1, [1], [4], None, 1]),
+                source_path="/app/" + str(conversation_id).removeprefix("c_"),
+            )
+            videos, text = self._parse_conversation_videos(raw)
+            if videos:
+                return videos
+            refusal = _classify_video_reply(text)
+            if refusal:
+                raise VideoGenerationError(refusal[0], refusal[1])
+        raise VideoGenerationError(
+            "timeout",
+            f"Video was not ready before the deadline; it may still appear in Gemini Web conversation {conversation_id}",
+        )
+
+    def _parse_conversation_videos(self, raw: str | None) -> tuple[list[dict], str]:
+        if not raw:
+            return [], ""
+        body = self._parse_wrb_body(raw, "hNvQHb")
+        if not isinstance(body, list) or not body:
+            return [], ""
+        turns = body[0]
+        if not isinstance(turns, list):
+            return [], ""
+        videos: list[dict] = []
+        text = ""
+        for raw_turn in turns:
+            if not isinstance(raw_turn, list) or len(raw_turn) < 4:
+                continue
+            replies = raw_turn[3]
+            if not isinstance(replies, list) or not replies:
+                continue
+            candidates = replies[0]
+            if not isinstance(candidates, list):
+                continue
+            for candidate in candidates:
+                if not isinstance(candidate, list):
+                    continue
+                videos.extend(_extract_generated_videos(candidate))
+                if not text and len(candidate) > 1:
+                    parts = candidate[1]
+                    if isinstance(parts, list) and parts and isinstance(parts[0], str):
+                        text = parts[0]
+            # Only the newest turn belongs to this generation.
+            break
+        return videos, text
+
+    async def _download_generated_video(self, url: str) -> bytes:
+        if not _trusted_media_url(url):
+            raise VideoGenerationError("download_failed", "Refusing generated-video download from an untrusted host")
+        headers = {"Referer": "https://gemini.google.com/"}
+        try:
+            resp = await self._http.get(
+                url,
+                cookies=self._get_cookies(GEMINI_APP_URL),
+                headers=headers,
+                allow_redirects=True,
+                timeout=300,
+            )
+        except Exception as e:
+            raise VideoGenerationError("download_failed", f"Generated video download failed: {e}") from e
+        content_type = (resp.headers.get("content-type") or "").lower()
+        if resp.status_code != 200:
+            raise VideoGenerationError("download_failed", f"Generated video download returned HTTP {resp.status_code}")
+        if content_type.startswith("text/") or "json" in content_type:
+            raise VideoGenerationError("download_failed", f"Generated video download returned {content_type}")
+        data = resp.content or b""
+        if len(data) > VIDEO_MAX_BYTES:
+            raise VideoGenerationError("download_failed", "Generated video exceeds the size limit")
+        if len(data) < 12 or data[4:8] != b"ftyp":
+            raise VideoGenerationError("download_failed", "Downloaded data is not an MP4 video")
+        return data
+
     def _parse_output(self, raw: str) -> dict:
         lines = raw.strip().split("\n")
         text_content = ""
@@ -4333,6 +4691,7 @@ class GeminiWebClient:
         conv_meta = None
         images: list[dict] = []
         canvases: list[dict] = []
+        videos: list[dict] = []
 
         for line in lines:
             line = line.strip()
@@ -4382,6 +4741,10 @@ class GeminiWebClient:
                 imgs = self._extract_generated_images(candidate)
                 if imgs:
                     images = imgs  # 生图是流式响应，用含图的最新帧
+                # 视频卡片：candidate[12] 的稀疏 JSPB 字段 60。
+                vids = _extract_generated_videos(candidate)
+                if vids:
+                    videos = vids
                 # Canvas 同理：参考实现注释明说 Canvas 只出现在部分帧、最后一帧常常
                 # 只有文本，所以必须"保留最新非空"而不是每帧覆盖。
                 cvs = _extract_canvases(candidate)
@@ -4400,7 +4763,7 @@ class GeminiWebClient:
         text_content = _strip_image_placeholders(text_content, images)
 
         return {"text": text_content, "conversation_id": encode_conversation_metadata(conv_meta),
-                "images": images, "thoughts": thoughts_content}
+                "images": images, "thoughts": thoughts_content, "videos": videos}
 
     @staticmethod
     def _extract_generated_images(candidate: list) -> list[dict]:

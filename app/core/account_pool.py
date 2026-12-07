@@ -1595,6 +1595,56 @@ class AccountPool:
                 if not released:
                     await self.release(account, success=False)
 
+    async def generate_video(self, prompt: str, model: str, aspect: int = 1,
+                             poll_interval: float = 10, timeout: float = 600) -> dict:
+        """Generate one video on the selected account, with the same failover rules.
+
+        A video job is long (typically 1-2 minutes), so it holds the account's
+        concurrency slot until the MP4 is downloaded. Gemini Web itself rejects
+        parallel inference from one session, so serializing chat and video is
+        intentional.
+        """
+        tried: set = set()
+        last_err = None
+        while True:
+            try:
+                account = await self.acquire(exclude=tried if tried else None)
+            except RuntimeError:
+                if last_err is not None:
+                    raise last_err
+                raise
+            t0 = time.time()
+            released = False
+            try:
+                result = await account.client.generate_video(
+                    prompt, model, aspect, poll_interval, timeout
+                )
+                live_metrics.record_request(model, (time.time() - t0) * 1000)
+                await self.release(account, success=True)
+                released = True
+                return _with_account_id(result, account)
+            except (asyncio.CancelledError, GeneratorExit):
+                await self.release_disconnected(account)
+                released = True
+                raise
+            except Exception as e:
+                live_metrics.record_request(model, (time.time() - t0) * 1000)
+                if _is_retryable(e):
+                    last_err = e
+                    tried.add(account.id)
+                    await self.release(account, success=False, cooldown=_is_5xx(e), error=_error_summary(e))
+                    released = True
+                    if isinstance(e, HTTPStatusError) and e.status_code in (401, 403):
+                        account.status = AccountStatus.EXPIRED
+                    logger.warning(f"Account {account.id} video got {e}; failing over (tried={len(tried)})")
+                    continue
+                await self._release_failed(account, e)
+                released = True
+                raise
+            finally:
+                if not released:
+                    await self.release(account, success=False)
+
     async def generate_stream(self, prompt: str, model: str, conversation_id: str = "",
                               attachments: list | None = None, gem_id: str | None = None,
                               account_id: str | None = None, extended_thinking: bool = False):
