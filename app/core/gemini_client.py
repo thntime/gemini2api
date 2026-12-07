@@ -4659,6 +4659,10 @@ class GeminiWebClient:
             videos, text = self._parse_conversation_videos(raw)
             if videos:
                 return videos
+            kind = failure_reply_kind(text, videos, "")
+            if kind:
+                code = "refused" if kind == REFUSAL_REPLY else "upstream_error"
+                raise VideoGenerationError(code, _safe_video_message(text) or "Gemini failed to generate the video")
             refusal = _classify_video_reply(text)
             if refusal:
                 raise VideoGenerationError(refusal[0], refusal[1])
