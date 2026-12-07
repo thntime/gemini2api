@@ -5,6 +5,7 @@ import os
 import time
 
 from app.core.gemini_client import (
+    _classify_video_reply,
     GEMINI_MODELS,
     GeminiWebClient,
     VIDEO_ASPECT_LANDSCAPE,
@@ -12,6 +13,7 @@ from app.core.gemini_client import (
     _build_model_header_video,
     _extract_generated_videos,
     _parse_video_item,
+    _video_conversation_id,
 )
 from app.core.video_jobs import VideoJobStore
 from app.routers import videos
@@ -111,11 +113,24 @@ def test_encode_payload_video_matches_web_client():
 
 
 def test_video_model_header_advertises_video_tool():
-    headers = _build_model_header_video("gemini-pro", "uuid", 1, GEMINI_MODELS)
+    headers = _build_model_header_video("gemini-pro", "request", "generation", 1, GEMINI_MODELS)
     from app.core.gemini_client import MODEL_HEADER_KEY
 
     header = json.loads(headers[MODEL_HEADER_KEY])
     assert header[8] == [4, 5, 6, 8, 16]
+    assert headers["x-goog-ext-525005358-jspb"] == '["request", 1]'
+
+
+def test_video_refusal_is_classified_not_timed_out():
+    assert _classify_video_reply("I'm having a hard time fulfilling your request. Can I help you with something else instead?")[0] == "refused"
+    assert _classify_video_reply("Your video limit resets tomorrow")[0] == "quota_exceeded"
+    assert _classify_video_reply("I'm generating your video") is None
+
+
+def test_video_conversation_id_unwraps_chat_triple():
+    assert _video_conversation_id('["c_1", "r_1", "rc_1"]') == "c_1"
+    assert _video_conversation_id("c_1") == "c_1"
+    assert _video_conversation_id("") == ""
 
 
 def test_parse_conversation_videos():

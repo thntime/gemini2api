@@ -1891,7 +1891,15 @@ def _classify_video_reply(text: str) -> tuple[str, str] | None:
         return "quota_exceeded", "Gemini video generation limit reached; wait for the limit to reset"
     if any(
         phrase in lower
-        for phrase in ("can't generate", "cannot generate", "can't create", "unable to generate", "can't help with")
+        for phrase in (
+            "can't generate",
+            "cannot generate",
+            "can't create",
+            "unable to generate",
+            "can't help with",
+            "having a hard time fulfilling",
+            "can i help you with something else",
+        )
     ):
         return "refused", "Gemini declined to generate this video"
     return None
@@ -1902,14 +1910,28 @@ def _safe_video_message(text: str) -> str:
     return text[:500]
 
 
+def _video_conversation_id(raw: str) -> str:
+    """The chat path stores [cid, rid, rcid] as JSON; video polling needs the cid."""
+    if not raw:
+        return ""
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, list) and parsed and isinstance(parsed[0], str):
+            return parsed[0]
+    except (TypeError, ValueError):
+        pass
+    return raw
+
+
 def _build_model_header_video(
     model_name: str,
-    session_uuid: str,
+    request_id: str,
+    generation_id: str,
     thinking_level: int | None = None,
     models: dict | None = None,
 ) -> dict[str, str]:
     """Thinking-style 17-field model header with the Videos tool feature flag."""
-    headers = _build_model_header_thinking(model_name, session_uuid, thinking_level, models)
+    headers = _build_model_header_thinking(model_name, generation_id, thinking_level, models)
     if not headers:
         return headers
     try:
@@ -1919,6 +1941,7 @@ def _build_model_header_video(
     if isinstance(arr, list) and len(arr) > 8:
         arr[8] = [4, 5, 6, 8, 16]
         headers[MODEL_HEADER_KEY] = json.dumps(arr)
+        headers["x-goog-ext-525005358-jspb"] = json.dumps([request_id, 1])
     return headers
 
 
@@ -4558,13 +4581,25 @@ class GeminiWebClient:
         # Videos tool still needs a model header from the account's model table;
         # fall back to the contract pro model when the requested name is not a
         # discovered Gemini Web model.
+        table = self._model_table()
         resolved = _resolve_model(model, self.__dict__.get("_family_model"))
-        if resolved not in self._model_table():
-            model = "gemini-pro"
-        payload, uuid_val = self._encode_payload_video(prompt, model, aspect)
+        if resolved not in table:
+            # The Videos page uses the account's real pro model. Prefer the
+            # discovered Neon, then Hydrogen, and only then the contract alias.
+            for candidate in ("gemini-4-neon", "gemini-4-hydrogen", "gemini-pro"):
+                if candidate in table:
+                    model = candidate
+                    break
+            else:
+                model = "gemini-pro"
+        payload, request_id = self._encode_payload_video(prompt, model, aspect)
         form_data = {"at": self._session_token, "f.req": payload}
         headers = self._get_headers("POST", content_type="application/x-www-form-urlencoded")
-        headers.update(_build_model_header_video(model, uuid_val, None, self._model_table()))
+        headers.update(
+            _build_model_header_video(
+                model, request_id, self._session_uuid, None, self._model_table()
+            )
+        )
         cookies = self._get_cookies(GENERATE_URL)
         try:
             resp = await self._http.post(
@@ -4579,10 +4614,16 @@ class GeminiWebClient:
             )
 
         result = self._parse_output(resp.text)
-        conversation_id = result.get("conversation_id") or ""
+        # _parse_output stores the chat continuation triple as JSON
+        # ([cid, rid, rcid]); hNvQHb takes the bare conversation id.
+        conversation_id = _video_conversation_id(result.get("conversation_id") or "")
         text = VIDEO_PLACEHOLDER_RE.sub("", result.get("text") or "").strip()
         videos = result.get("videos") or []
         if not videos:
+            kind = failure_reply_kind(text, videos, prompt)
+            if kind:
+                code = "refused" if kind == REFUSAL_REPLY else "upstream_error"
+                raise VideoGenerationError(code, _safe_video_message(text) or "Gemini failed to generate the video")
             refusal = _classify_video_reply(text)
             if refusal:
                 raise VideoGenerationError(refusal[0], refusal[1])
