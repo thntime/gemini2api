@@ -433,3 +433,36 @@ def test_finalize_stream_reports_download_failure_instead_of_empty_text():
     assert final["videos"] == []
     assert final["text"].strip(), "取回失败时正文不能是空的"
     assert "取回失败" in final["text"]
+
+def test_non_stream_chat_turns_video_only_reply_into_a_download_link(client, monkeypatch, tmp_path):
+    """非流式同一条规矩：只回视频卡片的回答，正文必须给出可下载链接，不能是空。"""
+    from app.core.gem_mapping import GemMapping
+    from app.core.model_mapping import ModelMapping
+    from app.routers import openai as oai
+
+    client.app.state.model_mapping = ModelMapping(path=str(tmp_path / "mm2.json"))
+    client.app.state.gem_mapping = GemMapping(path=str(tmp_path / "gm2.json"))
+
+    async def only_video(prompt, model, conversation_id="", attachments=None, gem_id=None,
+                         account_id=None, extended_thinking=False):
+        return {"text": "", "conversation_id": "", "images": [], "thoughts": "",
+                "videos": [{"data": MP4, "mime": "video/mp4", "width": 1280, "height": 720,
+                            "duration": 4}]}
+
+    monkeypatch.setattr(oai.gemini_client, "generate", only_video)
+    monkeypatch.setattr(settings, "extended_thinking_enabled", False)
+    resp = client.post(
+        "/v1/chat/completions",
+        headers=AUTH,
+        json={"model": "gemini-flash", "stream": False,
+              "messages": [{"role": "user", "content": "生成一个3秒的小视频"}]},
+    )
+    assert resp.status_code == 200, resp.text
+    content = resp.json()["choices"][0]["message"]["content"]
+    assert "/v1/videos/" in content, content
+    assert "/content" in content, content
+
+    video_id = content.split("/v1/videos/")[1].split("/content")[0]
+    got = client.get(f"/v1/videos/{video_id}/content", headers=AUTH)
+    assert got.status_code == 200, got.text
+    assert got.content == MP4

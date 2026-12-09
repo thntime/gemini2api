@@ -4436,20 +4436,10 @@ class GeminiWebClient:
             text = _strip_image_placeholders(text, images)
         # 视频：卡片里的 URL 要带账号 Cookie 才下得动，客户端拿不走，所以在这里就下成字节，
         # 由路由登记成本地任务再给一条本服务可下载的链接（否则客户端只会看到一个 401 死链）。
-        candidates = list(videos or [])
-        if not candidates and not text.strip() and not result_images and conv_id \
-                and maybe_video_generation_intent(prompt):
-            # 上游先只回「正在生成视频」这类没有正文的帧，成片卡片要过一会儿才出现：
-            # 按会话轮询到出片，别把这段等待当成「模型没回答」。
-            candidates = await self._wait_for_video(conv_id, VIDEO_POLL_INTERVAL, VIDEO_TIMEOUT)
-        result_videos: list = []
-        if candidates:
-            try:
-                result_videos = [await self._video_bytes(candidates[0])]
-            except VideoGenerationError as e:
-                # 视频确实生成了、只是没取回来：正文必须说清楚，不能又变成空响应。
-                note = f"（视频已生成，但取回失败：{e.message}）"
-                text = (text.strip() + "\n\n" + note) if text.strip() else note
+        result_videos, video_note = await self._resolve_generated_videos(
+            videos, text, result_images, conv_id, prompt)
+        if video_note:
+            text = (text.strip() + "\n\n" + video_note) if text.strip() else video_note
         return {
             "type": "final",
             "text": text,
@@ -4458,6 +4448,27 @@ class GeminiWebClient:
             "thoughts": thoughts,
             "videos": result_videos,
         }
+
+    async def _resolve_generated_videos(self, videos, text, images, conv_id,
+                                        prompt) -> tuple[list, str]:
+        """把视频卡片变成可交付的字节；卡片迟到时按会话轮询到出片。
+
+        返回 (视频列表, 补充正文)。补充正文只在「确实生成了、但取不回来」时非空 ——
+        那种情况正文必须说清楚，绝不能又变成一条空响应（这次要修的就是这个病）。
+        流式收尾与非流式共用这一份，口径不会分叉。
+        """
+        candidates = list(videos or [])
+        if not candidates and not (text or "").strip() and not (images or []) and conv_id \
+                and maybe_video_generation_intent(prompt):
+            # 上游先只回「正在生成视频」这类没有正文的帧，成片卡片要过一会儿才出现：
+            # 按会话轮询到出片，别把这段等待当成「模型没回答」。
+            candidates = await self._wait_for_video(conv_id, VIDEO_POLL_INTERVAL, VIDEO_TIMEOUT)
+        if not candidates:
+            return [], ""
+        try:
+            return [await self._video_bytes(candidates[0])], ""
+        except VideoGenerationError as e:
+            return [], f"（视频已生成，但取回失败：{e.message}）"
 
     async def _video_bytes(self, video: dict) -> dict:
         """把一张视频卡片下成 MP4 字节，结构直接对齐 video_jobs.complete 的入参。"""
@@ -4542,6 +4553,18 @@ class GeminiWebClient:
         # 白名单清理的记录点（issue #23）：放在失败套话判定**之前** —— 那条路会抛异常，而会话
         # 已经在谷歌那边建好了，不记就是永远删不掉的垃圾。
         self._note_new_conversation(conversation_id, result.get("conversation_id"))
+
+        # 非流式同样要处理视频：Gemini 只回视频卡片时正文是空的，路由会把它当成
+        # 「模型没回答」去兜底，用户拿到的还是空响应。这里与流式共用同一份解析。
+        video_list, video_note = await self._resolve_generated_videos(
+            result.get("videos") or [], result.get("text") or "",
+            result.get("images") or [],
+            _video_conversation_id(result.get("conversation_id") or ""), prompt)
+        if video_list or video_note:
+            result["videos"] = video_list
+            if video_note:
+                base_text = (result.get("text") or "").strip()
+                result["text"] = (base_text + "\n\n" + video_note) if base_text else video_note
 
         # 谷歌的失败套话（规格 A.4）：解析完、下载图片之前就判 —— 非流式、buffered 带工具、深度研究、
         # 生图都经这里，手里也正好有这一轮发出去的 prompt（回声保护要用）。抛出去就自然不会写进

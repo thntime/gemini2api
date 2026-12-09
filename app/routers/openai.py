@@ -1,4 +1,4 @@
-import json
+﻿import json
 import time
 import uuid
 import asyncio
@@ -737,8 +737,9 @@ async def chat_completions(req: ChatRequest, request: Request):
         # 谷歌这一轮的调用（含退回不思考、完整历史重试）结束了：探测位必须在 finally 里释放（规格 C.3）
         breaker.release_probe()
 
-    # Gemini 返回空响应（无文本、无图）→ 第三方兜底（开关关闭/无候选时返回 None，零回归）
-    if is_empty_result(result):
+    # Gemini 返回空响应（无文本、无图、无视频）→ 第三方兜底（开关关闭/无候选时返回 None，零回归）。
+    # 有视频时不算空：视频卡片本来就没有正文，兜底到第三方只会答非所问。
+    if is_empty_result(result) and not (result.get("videos") or []):
         fb = await _fallback()
         if fb is not None:
             return JSONResponse(content=fb)
@@ -749,6 +750,11 @@ async def chat_completions(req: ChatRequest, request: Request):
     if gen_images:
         md = _images_to_markdown(gen_images, request)
         text = (md + "\n" + text.strip()) if text.strip() else md
+    # 视频：同样登记成本地任务再给链接（与真流式同一套，客户端都能直接下）
+    gen_videos = result.get("videos") or []
+    if gen_videos:
+        md = await _videos_md_from_entries(gen_videos, _image_base(request), resolved_model)
+        text = (text.strip() + "\n" + md) if text.strip() else md
     new_conv_id = result.get("conversation_id", "")
     completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
 
