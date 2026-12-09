@@ -1,0 +1,203 @@
+name: Sync Upstream
+
+# 把上游 xwteam/gemini2api 的新版本同步进本 fork 的 main。
+#
+# 为什么要门禁：本仓库 main 上有 fork 独有提交（视频生成等二次开发），如果跟着
+# 上游每个提交走，几乎每天都要人工解一次冲突。所以只在上游「发布新版本 tag」
+# 时才同步一次，把冲突收敛到版本边界上。
+#
+# 一次运行的流程：
+#   1. 拉上游 tag，取上游最新版本 tag
+#   2. 该 tag 已经是 main 的祖先 → 什么都不做（幂等，不会重复合并同一个版本）
+#   3. 否则合并 upstream/main（含该版本及其后的提交）
+#   4. 本地跑 ruff + pytest —— 与 ci.yml 同一道质量门禁
+#   5. 通过 → 推 main；冲突或门禁红 → 回滚本地合并、开 issue、main 保持不动
+#
+# 手动执行：gh workflow run sync-upstream.yml --repo thntime/gemini2api
+on:
+  schedule:
+    # 每天北京时间 09:43（UTC 01:43）。错开 ci.yml 周一 09:17 的依赖审计窗口。
+    - cron: "43 1 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+# 串行执行：上一次没跑完时不叠加新的同步，避免两个 run 同时往 main 推。
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync upstream release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Fetch upstream tags
+        run: |
+          git remote add upstream https://github.com/xwteam/gemini2api.git
+          git fetch upstream --tags --force --prune
+
+      - name: Check version gate
+        id: gate
+        run: |
+          set -euo pipefail
+          # 只认上游自己的 tag；用 sort -V 而不是字典序（v1.6.9 < v1.6.10，字典序会判反）
+          up_tag=$(git ls-remote --tags --refs upstream \
+            | awk -F'refs/tags/' 'NF > 1 { print $2 }' \
+            | grep -E '^v[0-9]' \
+            | sort -V | tail -n1 || true)
+          if [ -z "$up_tag" ]; then
+            echo "上游没有任何版本 tag，跳过本次同步"
+            echo "sync=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "上游最新版本 tag：$up_tag"
+          echo "up_tag=$up_tag" >> "$GITHUB_OUTPUT"
+          if git merge-base --is-ancestor "refs/tags/${up_tag}^{commit}" HEAD; then
+            echo "$up_tag 已在 main 里，无需同步"
+            echo "sync=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "$up_tag 尚未进入 main，开始同步"
+            echo "sync=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Merge upstream main
+        id: merge
+        if: steps.gate.outputs.sync == 'true'
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD > "$RUNNER_TEMP/pre_merge_head"
+          if git merge --no-ff --no-edit \
+            -m "merge: 同步上游 ${{ steps.gate.outputs.up_tag }}" upstream/main; then
+            echo "outcome=merged" >> "$GITHUB_OUTPUT"
+            echo "本次合并带入的提交："
+            git log --oneline "$(cat "$RUNNER_TEMP/pre_merge_head")..HEAD" | head -20
+          else
+            # 冲突：把冲突文件带出去给 issue 用，然后撤销本地合并（main 不脏）
+            {
+              echo "outcome=conflict"
+              echo "conflicted<<CONFLICT_EOF"
+              git diff --name-only --diff-filter=U
+              echo "CONFLICT_EOF"
+            } >> "$GITHUB_OUTPUT"
+            git merge --abort
+          fi
+
+      - name: Set up Python 3.12
+        if: steps.merge.outputs.outcome == 'merged'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      # 装依赖放在合并之后：上游若改了 requirements，门禁要按合并后的依赖跑。
+      - name: Install dependencies
+        if: steps.merge.outputs.outcome == 'merged'
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Quality gate (ruff + pytest)
+        id: quality
+        if: steps.merge.outputs.outcome == 'merged'
+        continue-on-error: true
+        run: |
+          ruff check .
+          pytest
+
+      - name: Rollback local merge
+        if: steps.merge.outputs.outcome == 'merged' && steps.quality.outcome == 'failure'
+        run: |
+          git reset --hard "$(cat "$RUNNER_TEMP/pre_merge_head")"
+          echo "质量门禁未通过，已回滚本地合并，main 未推送"
+
+      - name: Push to main
+        if: steps.merge.outputs.outcome == 'merged' && steps.quality.outcome == 'success'
+        run: git push origin HEAD:main
+
+      # 失败留痕：同一个同步问题只维护一个 open issue，重复失败只追加评论。
+      - name: Report failure in an issue
+        if: steps.merge.outputs.outcome == 'conflict' || (steps.merge.outputs.outcome == 'merged' && steps.quality.outcome == 'failure')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          UP_TAG: ${{ steps.gate.outputs.up_tag }}
+          OUTCOME: ${{ steps.merge.outputs.outcome }}
+          CONFLICTED: ${{ steps.merge.outputs.conflicted }}
+        run: |
+          set -euo pipefail
+          if [ "$OUTCOME" = "conflict" ]; then
+            title="sync-upstream: 合并上游 $UP_TAG 冲突，需人工解决"
+            {
+              echo "上游发布了 \`$UP_TAG\`，自动合并 \`upstream/main\` 时产生冲突。**\`main\` 未改动**，本地合并已撤销。"
+              echo
+              echo "冲突文件："
+              echo
+              echo '```'
+              echo "${CONFLICTED:-（未取到列表，请查看 run 日志）}"
+              echo '```'
+            } > "$RUNNER_TEMP/issue.md"
+          else
+            title="sync-upstream: 上游 $UP_TAG 合并后质量门禁未通过"
+            {
+              echo "上游发布了 \`$UP_TAG\`，合并 \`upstream/main\` 成功，但 \`ruff check .\` / \`pytest\` 未通过。**\`main\` 未推送**，本地合并已回滚。"
+              echo
+              echo "需要先修好门禁再重跑同步。run 日志里能看到是依赖安装失败，还是 \`ruff\` / \`pytest\` 报错。"
+            } > "$RUNNER_TEMP/issue.md"
+          fi
+
+          {
+            echo
+            echo "---"
+            echo "本地复现："
+            echo
+            echo '```bash'
+            echo "git fetch upstream --tags"
+            echo "git merge --no-ff upstream/main   # 冲突时手工解决后 git add + git commit"
+            echo "pip install -r requirements.txt -r requirements-dev.txt"
+            echo "ruff check . && pytest"
+            echo '```'
+            echo
+            echo "处理完推到 main 后，本 issue 会在下一次同步成功时自动关闭。run: $GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID"
+          } >> "$RUNNER_TEMP/issue.md"
+
+          gh label create sync-upstream --color BFD4F2 --description "上游同步" 2>/dev/null || true
+          existing=$(gh issue list --label sync-upstream --state open \
+            --json number --jq '.[0].number // empty' || true)
+          if [ -n "$existing" ]; then
+            echo "已存在 open issue #$existing，追加评论"
+            gh issue comment "$existing" --body-file "$RUNNER_TEMP/issue.md"
+          else
+            gh issue create --title "$title" --body-file "$RUNNER_TEMP/issue.md" --label sync-upstream
+          fi
+
+      - name: Close resolved sync issues
+        if: steps.merge.outputs.outcome == 'merged' && steps.quality.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          UP_TAG: ${{ steps.gate.outputs.up_tag }}
+        run: |
+          set -euo pipefail
+          existing=$(gh issue list --label sync-upstream --state open \
+            --json number --jq '.[0].number // empty' 2>/dev/null || true)
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "已同步上游 \`$UP_TAG\` 并推送到 main，本 issue 自动关闭。"
+            gh issue close "$existing"
+          fi
