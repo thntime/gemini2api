@@ -18,6 +18,7 @@ from app.core.gemini_client import (
     VideoGenerationError,
 )
 from app.core.video_jobs import video_jobs
+from app.utils.prompt import _parse_image_url
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["Videos"])
@@ -29,6 +30,22 @@ class VideoCreateRequest(BaseModel):
     size: str | None = None
     aspect_ratio: str | None = None
     seconds: str | int | None = None
+    # 图生视频的首帧/参考图：http(s) URL 或 data URI。与聊天路径的图片入参同一套格式。
+    input_reference: str | None = None
+
+
+def _input_attachments(value: str | None) -> list[dict]:
+    """把 input_reference 解析成上传用的附件描述（复用聊天路径的解析器）。
+
+    非法值直接抛 ValueError，由路由回 400 —— 绝不能「收下但不用」：那种情况下
+    上游收到的是纯文本，用户拿到的却是一条正常返回，等于把错误藏起来。
+    """
+    if not value:
+        return []
+    att = _parse_image_url(str(value).strip(), 0)
+    if att is None:
+        raise ValueError("input_reference must be an http(s) URL or a base64 data URI")
+    return [att]
 
 
 def _video_size(request: VideoCreateRequest) -> str:
@@ -43,10 +60,14 @@ def _video_aspect(size: str) -> int:
     return VIDEO_ASPECT_PORTRAIT if size == "720x1280" else VIDEO_ASPECT_LANDSCAPE
 
 
-async def _run_video(job_id: str, prompt: str, model: str, aspect: int) -> None:
+async def _run_video(job_id: str, prompt: str, model: str, aspect: int,
+                     attachments: list | None = None) -> None:
     try:
         await video_jobs.mark_running(job_id)
-        result = await gemini_client.generate_video(prompt, model, aspect)
+        # 只在真有参考图时才多传一个参数：无图路径的调用形状保持原样（既有调用点与测试
+        # 的假实现都是三参数形态，多传一个空列表会把它们打红）。
+        extra = {"attachments": attachments} if attachments else {}
+        result = await gemini_client.generate_video(prompt, model, aspect, **extra)
         await video_jobs.complete(
             job_id,
             result["data"],
@@ -73,6 +94,13 @@ async def create_video(req: VideoCreateRequest, request: Request):
             status_code=400,
             content={"error": {"message": "prompt is required", "type": "invalid_request_error"}},
         )
+    try:
+        attachments = _input_attachments(req.input_reference)
+    except ValueError as e:
+        return JSONResponse(
+            status_code=400,
+            content={"error": {"message": str(e), "type": "invalid_request_error"}},
+        )
     size = _video_size(req)
     seconds = str(req.seconds or "10")
     model = (req.model or "gemini-auto").strip() or "gemini-auto"
@@ -88,7 +116,9 @@ async def create_video(req: VideoCreateRequest, request: Request):
                 }
             },
         )
-    task = asyncio.create_task(_run_video(job["id"], prompt, model, _video_aspect(size)))
+    task = asyncio.create_task(
+        _run_video(job["id"], prompt, model, _video_aspect(size), attachments)
+    )
     video_jobs.track(task)
     return job
 

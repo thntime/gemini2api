@@ -92,6 +92,54 @@ class VideoJobStore:
             job["_data"] = data
             job["_mime"] = mime or "video/mp4"
 
+    async def adopt(
+        self,
+        data: bytes,
+        mime: str,
+        width: int | None = None,
+        height: int | None = None,
+        duration: float = 0.0,
+        conversation_id: str = "",
+        prompt: str = "",
+        model: str = "",
+        size: str = "",
+    ) -> dict:
+        """把已经生成好的视频直接登记成一个已完成任务，返回对外结构。
+
+        为什么不能走 create_if_idle：那条路有「同一时间只跑一个视频任务」的闸门
+        （_running），而 chat 流式路径里的视频在上游早就生成完了，这里只是需要一个
+        本服务可下载的地址。借用那道闸门会把一次普通聊天算成占用视频槽位。
+        """
+        async with self._lock:
+            self._prune_locked()
+            now = int(time.time())
+            job_id = "video_" + uuid.uuid4().hex
+            job = {
+                "id": job_id,
+                "object": "video",
+                "model": model or "gemini-auto",
+                "status": "completed",
+                "progress": 100,
+                "created_at": now,
+                "completed_at": now,
+                "expires_at": now + VIDEO_JOB_TTL_SECONDS,
+                "prompt": prompt,
+                "seconds": str(round(float(duration), 3)) if duration else "",
+                "size": size,
+                "error": None,
+                "content_url": f"/v1/videos/{job_id}/content",
+                "conversation_id": conversation_id or None,
+                "_data": data,
+                "_mime": mime or "video/mp4",
+            }
+            if width:
+                job["width"] = int(width)
+            if height:
+                job["height"] = int(height)
+            self._jobs[job_id] = job
+            self._trim_locked()
+            return _public(job)
+
     async def fail(self, job_id: str, code: str, message: str) -> None:
         async with self._lock:
             job = self._jobs.get(job_id)

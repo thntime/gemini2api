@@ -528,6 +528,58 @@ curl -X POST http://localhost:5918/openai/v1/images/generations \
 > [!TIP]
 > 三家对话接口（OpenAI / Claude / Gemini）检测到生成图片时，也会自动将图片嵌入回复中（OpenAI 用 markdown 图片语法、Claude 用 image block、Gemini 用 inlineData）。
 
+### 视频生成（OpenAI Videos 形状）
+
+Gemini Web 的视频生成是**异步任务**：建任务 → 轮询 → 下载成片。形状对齐 OpenAI Sora 2 的 `/v1/videos`，OpenAI SDK 与 New API 的 openai_video 渠道可直接调用。也可使用裸路径 `/v1/videos`。
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| POST | `/openai/v1/videos` | 建任务，立刻返回任务对象，不等成片 |
+| GET | `/openai/v1/videos` | 列出内存里的任务（最多 20 条，1 小时过期） |
+| GET | `/openai/v1/videos/{id}` | 查任务状态：`queued` / `in_progress` / `completed` / `failed` |
+| GET | `/openai/v1/videos/{id}/content` | 下载 MP4；还没出片返回 409 |
+| DELETE | `/openai/v1/videos/{id}` | 删除任务 |
+
+**建任务请求体**：
+
+| 参数 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `prompt` | string | 是 | 视频描述 |
+| `model` | string | 否 | 默认 `gemini-auto` |
+| `size` | string | 否 | `1280x720`（默认）或 `720x1280` |
+| `aspect_ratio` | string | 否 | 传 `9:16` 等价于 `size=720x1280` |
+| `seconds` | string / number | 否 | 记录用，默认 `10`；实际时长由上游决定 |
+| `input_reference` | string | 否 | **图生视频**的首帧/参考图：http(s) URL 或 `data:image/png;base64,...`。非法值直接 400，不会被静默忽略 |
+
+**图生视频示例**：
+
+```bash
+curl -X POST http://localhost:5918/v1/videos \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer sk-你的API密钥" \
+  -d '{
+    "prompt": "小鱼在水中游",
+    "input_reference": "https://example.com/fish.png",
+    "size": "720x1280"
+  }'
+```
+
+**轮询与下载**：
+
+```bash
+curl http://localhost:5918/v1/videos/video_xxxx -H "Authorization: Bearer sk-你的API密钥"
+curl -o out.mp4 http://localhost:5918/v1/videos/video_xxxx/content -H "Authorization: Bearer sk-你的API密钥"
+```
+
+**超时与失败码**：
+
+- 视频等待上限 **900 秒**（15 分钟）。建任务后立刻返回，HTTP 请求不会被视频时长拖住；对话接口里遇到视频会阻塞等到成片，期间靠 SSE 保活帧维持连接。
+- 同一时间只跑一个视频任务，第二个请求返回 429，`error.code` 为 `video_busy`。
+- 失败时 `error.code` 取值：`refused`（上游拒答）、`quota_exceeded`（额度用尽）、`no_video`（没出片）、`download_failed`（成片下载失败）、`upstream_error`（上游报错）。
+
+> [!NOTE]
+> 走对话接口（`/chat/completions`）让 Gemini 出视频时，成片会被自动登记成本地任务，回复正文里给一条 `/v1/videos/{id}/content` 链接。视频卡片本身没有正文，改造前这里会返回空内容，客户端只能看到「无响应内容」。
+
 ## Claude 兼容 API
 
 ### GET /claude/v1/models

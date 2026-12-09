@@ -1,11 +1,15 @@
 """Gemini Web video generation: wire parsing, payload shape and job store."""
 import asyncio
+import base64
 import json
 import os
 import time
 
+from app.config import settings
 from app.core.gemini_client import (
     _classify_video_reply,
+    _GENERATE_TIMEOUT_VIDEO,
+    generate_timeout_for_family,
     GEMINI_MODELS,
     GeminiWebClient,
     VIDEO_ASPECT_LANDSCAPE,
@@ -198,3 +202,177 @@ def test_video_router_create_poll_and_content(client, monkeypatch):
     content = client.get(f"/v1/videos/{job['id']}/content", headers=headers)
     assert content.status_code == 200
     assert content.content == MP4
+
+# ---------------------------------------------------------------------------
+# 图生视频 + 流式回显（2026-12-09 改造）
+# ---------------------------------------------------------------------------
+
+AUTH = {"Authorization": f"Bearer {API_KEY}"}
+
+
+def _wrb_frame(text: str, with_video: bool) -> list:
+    """造一个流式 wrb.fr 帧（与真实响应同构：payload[4] 是候选数组）。"""
+    payload = [None, None, None, None, [_candidate(text, with_video)]]
+    return ["wrb.fr", None, json.dumps(payload)]
+
+
+def _sse_contents(body: str) -> str:
+    """把 SSE 响应里所有正文增量拼起来。"""
+    out = []
+    for line in body.splitlines():
+        line = line.strip()
+        if not line.startswith("data: "):
+            continue
+        data = line[len("data: "):]
+        if data == "[DONE]":
+            continue
+        try:
+            obj = json.loads(data)
+        except Exception:
+            continue
+        for choice in obj.get("choices", []):
+            piece = (choice.get("delta") or {}).get("content")
+            if piece:
+                out.append(piece)
+    return "".join(out)
+
+
+def test_videos_from_wrb_reads_video_card_out_of_a_stream_frame():
+    """流式循环必须能从单帧里认出视频卡片（改造前整段循环没有 video 字样）。"""
+    client = object.__new__(GeminiWebClient)
+    assert client._videos_from_wrb(_wrb_frame("你的视频已准备就绪", True))[0]["url"] == VIDEO_URL
+    assert client._videos_from_wrb(_wrb_frame("普通回答", False)) == []
+    assert client._videos_from_wrb(["wrb.fr", None, "not json"]) == []
+
+
+def test_finalize_stream_downloads_video_card_into_bytes():
+    """收尾必须把卡片下成字节：卡片 URL 要 Cookie，客户端拿不走。"""
+    client = object.__new__(GeminiWebClient)
+    asked = []
+
+    async def fake_download(url):
+        asked.append(url)
+        return MP4
+
+    client._download_generated_video = fake_download
+    card = {"url": VIDEO_URL, "mime": "video/mp4", "width": 1280, "height": 720, "duration": 4}
+    final = asyncio.run(client._finalize_stream("", "c_1", [], "", None, [card], "生成一个视频"))
+    assert asked == [VIDEO_URL]
+    assert final["videos"][0]["data"] == MP4
+    assert final["videos"][0]["width"] == 1280
+    assert final["videos"][0]["duration"] == 4
+
+
+def test_stream_chat_turns_video_only_reply_into_a_download_link(client, monkeypatch, tmp_path):
+    """端到端：只回视频卡片的流式请求，正文必须给出能下载的链接，而不是空内容。"""
+    from app.core.gem_mapping import GemMapping
+    from app.core.model_mapping import ModelMapping
+    from app.routers import openai as oai
+
+    # 真流式路径要读这两张映射表（正常由 lifespan 建），这里给临时实例。
+    client.app.state.model_mapping = ModelMapping(path=str(tmp_path / "mm.json"))
+    client.app.state.gem_mapping = GemMapping(path=str(tmp_path / "gm.json"))
+
+    async def only_video(prompt, model, conversation_id="", attachments=None, gem_id=None,
+                         account_id=None, extended_thinking=False):
+        yield {
+            "type": "final", "text": "", "conversation_id": "c_video", "images": [],
+            "thoughts": "",
+            "videos": [{"data": MP4, "mime": "video/mp4", "width": 1280, "height": 720,
+                        "duration": 4}],
+        }
+
+    monkeypatch.setattr(oai.gemini_client, "generate_stream", only_video)
+    monkeypatch.setattr(settings, "extended_thinking_enabled", False)
+    resp = client.post(
+        "/v1/chat/completions",
+        headers=AUTH,
+        json={"model": "gemini-flash", "stream": True,
+              "messages": [{"role": "user", "content": "生成一个3秒的小视频"}]},
+    )
+    assert resp.status_code == 200, resp.text
+    content = _sse_contents(resp.text)
+    assert "/v1/videos/" in content, content
+    assert "/content" in content, content
+
+    video_id = content.split("/v1/videos/")[1].split("/content")[0]
+    got = client.get(f"/v1/videos/{video_id}/content", headers=AUTH)
+    assert got.status_code == 200, got.text
+    assert got.content == MP4
+
+
+def test_encode_payload_video_fills_attachment_slot_for_reference_image():
+    """图生视频：上传后的文件标识必须进 payload 第 3 格（与聊天路径同构）。"""
+    class Stub:
+        _family_model = None
+
+        def _model_table(self):
+            return GEMINI_MODELS
+
+    payload, _ = GeminiWebClient._encode_payload_video(
+        Stub(), "A cat", "gemini-auto", VIDEO_ASPECT_LANDSCAPE, [("file-1", "image_0.png")]
+    )
+    inner = json.loads(json.loads(payload)[1])
+    assert inner[0][3] == [[["file-1"], "image_0.png"]]
+    # 视频工具本身不能被图片挤掉
+    assert inner[49] == 11
+    assert inner[55] == [[16]]
+
+
+def test_encode_payload_video_without_reference_image_keeps_slot_empty():
+    """不带图时第 3 格必须是 None（逐字节防回归）。"""
+    class Stub:
+        _family_model = None
+
+        def _model_table(self):
+            return GEMINI_MODELS
+
+    payload, _ = GeminiWebClient._encode_payload_video(
+        Stub(), "A cat", "gemini-auto", VIDEO_ASPECT_LANDSCAPE
+    )
+    inner = json.loads(json.loads(payload)[1])
+    assert inner[0][3] is None
+    assert len(inner[0]) == 10
+
+
+def test_video_router_rejects_invalid_input_reference(client):
+    """非法参考图必须 400，绝不能收下不用（那样上游拿到的是纯文本）。"""
+    resp = client.post("/v1/videos", headers=AUTH,
+                       json={"prompt": "A cat", "input_reference": "not-a-url"})
+    assert resp.status_code == 400, resp.text
+    assert "input_reference" in resp.text
+
+
+def test_video_router_uploads_reference_image_before_generating(client, monkeypatch):
+    """带图建任务时，附件要真的传到客户端那一层（不是只存在 JSON 里）。"""
+    seen = {}
+
+    async def fake_generate_video(prompt, model, aspect, attachments=None):
+        seen["attachments"] = attachments
+        return {"data": MP4, "mime": "video/mp4", "width": 1280, "height": 720,
+                "duration": 4, "conversation_id": "c_test"}
+
+    monkeypatch.setattr(videos.gemini_client, "generate_video", fake_generate_video)
+    data_uri = "data:image/png;base64," + base64.b64encode(b"\x89PNG\r\n").decode()
+    resp = client.post("/v1/videos", headers=AUTH,
+                       json={"prompt": "A cat", "input_reference": data_uri})
+    assert resp.status_code == 200, resp.text
+    job = resp.json()
+
+    deadline = time.time() + 3
+    while time.time() < deadline:
+        if client.get(f"/v1/videos/{job['id']}", headers=AUTH).json()["status"] in (
+                "completed", "failed"):
+            break
+        time.sleep(0.02)
+
+    assert seen.get("attachments"), "参考图没有传到生成层"
+    assert seen["attachments"][0]["data"] == b"\x89PNG\r\n"
+
+
+def test_video_intent_raises_generate_budget_to_video_timeout():
+    """视频意图只加不减：pro 的 300 秒预算要被抬到视频档，别的意图不受影响。"""
+    assert _GENERATE_TIMEOUT_VIDEO >= 900
+    assert generate_timeout_for_family("pro", "生成一个3秒的小视频，小鱼在水里游") >= 900
+    assert generate_timeout_for_family("pro", "帮我写一段排序算法") == 300
+    assert generate_timeout_for_family("flash", "画一张猫的图片") >= 180

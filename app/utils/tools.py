@@ -145,6 +145,26 @@ def maybe_image_generation_intent(text: str) -> bool:
     return has_noun and has_verb
 
 
+_VIDEO_NOUNS = ("视频", "短片", "小视频", "动画", "video", "clip", "veo", "sora")
+_VIDEO_VERBS = ("生成", "做", "拍", "出", "整", "制作", "来一段", "来一个",
+                "generate", "create", "make", "render", "produce")
+
+
+def maybe_video_generation_intent(text: str) -> bool:
+    """宽松判断是否可能是「生成视频」意图。
+
+    只用来给等待预算**加时**（见 generate_timeout_for_family），从不减时，所以刻意
+    放宽：漏判的代价是一条还在出片的请求被按文本预算掐断，误判的代价只是多等一会儿。
+    词表跟生图那套同一个思路：名词 + 动词都命中才算。
+    """
+    if not text:
+        return False
+    low = text.lower()
+    if not any(n in low for n in _VIDEO_NOUNS):
+        return False
+    return any(v in low for v in _VIDEO_VERBS)
+
+
 def build_tool_prompt(prompt: str, tools: list[dict], tool_choice=None) -> str:
     if not tools:
         return prompt

@@ -114,6 +114,28 @@ def _images_to_markdown(images: list, request) -> str:
     return _images_md_from_base(images, _image_base(request))
 
 
+async def _videos_md_from_entries(videos: list, base: str, model: str = "") -> str:
+    """把流式拿到的成片登记成本地视频任务，返回 markdown 链接。
+
+    视频卡片里的 URL 要带账号 Cookie 才下得动，直接甩给客户端等于给一条死链；统一
+    落到 /v1/videos/{id}/content，客户端和面板都能直接下载。
+    """
+    from app.core.video_jobs import video_jobs
+
+    lines = []
+    for video in videos:
+        job = await video_jobs.adopt(
+            video["data"],
+            video.get("mime") or "video/mp4",
+            video.get("width"),
+            video.get("height"),
+            video.get("duration") or 0,
+            model=model,
+        )
+        lines.append(f"[generated video]({base}{job['content_url']})")
+    return "\n".join(lines)
+
+
 def _json_body(resp) -> dict | None:
     """把 forward_to_provider 的 JSONResponse body 解析成 dict（失败返回 None）。"""
     try:
@@ -871,6 +893,7 @@ async def _stream_response(prompt: str, model: str, has_tools: bool, gemini_conv
     new_conv_id = ""
     new_account_id = ""
     final_images = []
+    final_videos = []
     streamed_any = False
     emitted_thoughts = ""  # 已发出的思维链前缀，用于跟已知累积 thoughts 做前缀 diff 只发增量
     # 不回传时（客户端没要求思考、是按默认档开的）思考只进内部记账，一个字都不进 SSE。
@@ -942,6 +965,7 @@ async def _stream_response(prompt: str, model: str, has_tools: bool, gemini_conv
                 new_conv_id = evt.get("conversation_id", "")
                 new_account_id = evt.get("account_id") or ""
                 final_images = evt.get("images") or []
+                final_videos = evt.get("videos") or []
     except Exception as e:
         # 尚未流出任何正文时，非流式不思考重试一次：
         #   - 会话ID 过期等场景：用完整 prompt、开新会话重试（原有逻辑）；
@@ -1012,8 +1036,9 @@ async def _stream_response(prompt: str, model: str, has_tools: bool, gemini_conv
             yield _err_chunk(e)
             return
 
-    # Gemini 真流式整条为空（只发过 role 首帧，未流出任何内容）→ 第三方兜底
-    if not streamed_any and not (full_text or "").strip() and not final_images:
+    # Gemini 真流式整条为空（只发过 role 首帧，未流出任何内容）→ 第三方兜底。
+    # 有视频时不算空：视频卡片本来就没有正文，兜底到第三方只会答非所问。
+    if not streamed_any and not (full_text or "").strip() and not final_images and not final_videos:
         emitted = False
         async for chunk in _fallback_stream(conv, request, req, messages_raw, model, completion_id, model_name,
                                             breaker=breaker):
@@ -1026,6 +1051,20 @@ async def _stream_response(prompt: str, model: str, has_tools: bool, gemini_conv
     # 此时图片在最后帧拿到，补发图片增量；用单换行紧凑拼接，保证图能独立成行正常显示。
     if final_images:
         md = _images_md_from_base(final_images, base_url)
+        tail = ("\n" + md) if full_text.strip() else md
+        full_text += tail
+        chunk = StreamChunk(
+            id=completion_id, model=model_name,
+            choices=[StreamChoice(delta=StreamDelta(content=tail))],
+        )
+        yield format_sse(chunk.model_dump())
+
+    # 视频兜底：Gemini 用视频卡片回答时正文本来就是空的（网页上那句「你的视频已准备就绪」
+    # 是前端自己的文案，不是模型输出）。过去这里直接落到「无响应内容」，用户以为失败、
+    # 反复重试，而每次重试上游都真生成一条视频 —— 白烧额度还留一堆会话。现在把成片登记成
+    # 本地任务，正文给一条本服务可下载的链接（卡片 URL 要账号 Cookie，客户端拿不走）。
+    if final_videos:
+        md = await _videos_md_from_entries(final_videos, base_url, model_name)
         tail = ("\n" + md) if full_text.strip() else md
         full_text += tail
         chunk = StreamChunk(

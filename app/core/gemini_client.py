@@ -30,7 +30,7 @@ from app.core.fingerprint.cookie_jar import (
 )
 from app.core.fingerprint.jitter import apply_jitter, random_delay_factor
 from app.core.usage_metrics import live_metrics
-from app.utils.tools import maybe_image_generation_intent
+from app.utils.tools import maybe_image_generation_intent, maybe_video_generation_intent
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +38,9 @@ _IMAGE_DOWNLOAD_TIMEOUT = 25  # 单次 GET 超时（秒），避免 =s0 全分�
 _IMAGE_SIZE_DEFAULT = "=s2048"  # 2048px 边长足够预览，字节/耗时远小于 =s0
 _GENERATE_TIMEOUT_DEFAULT = 60  # 认不出模型族时的兜底
 _GENERATE_TIMEOUT_IMAGE = 180  # 生图 POST 超时（pro 常 >60s，flash 通常 <60s）
+# 视频是整个产品里最慢的操作：实测「图片 + 提示词」40 秒才回第一帧，成片还要更久。
+# 与生图同一套「只加不减」规则，命中视频意图就把预算抬到这一档。
+_GENERATE_TIMEOUT_VIDEO = 900
 # 非流式 POST 超时按模型族分层：同一道难题 flash-lite 几秒就回，pro / 开了思考的 flash
 # 经常 80 秒以上（实测 87s）。过去全族共用 60s，于是"模型越强越容易被我们自己掐断"，
 # 而且掐断后还会被通用重试放大成 60→等1s→60→等2s→60，用户等 183 秒才看到失败。
@@ -130,6 +133,13 @@ def generate_timeout_for_family(family: str, prompt: str) -> float:
             getattr(settings, "generate_timeout_image", None) or _GENERATE_TIMEOUT_IMAGE
         )
         timeout = max(timeout, image_timeout)
+    if maybe_video_generation_intent(prompt):
+        # 视频同样只加不减：一条 pro 的视频请求按 300 秒掐断，用户看到的是「超时失败」，
+        # 而上游其实还在出片 —— 与当年「模型越强越容易被我们自己掐断」是同一个错。
+        video_timeout = float(
+            getattr(settings, "generate_timeout_video", None) or _GENERATE_TIMEOUT_VIDEO
+        )
+        timeout = max(timeout, video_timeout)
     return timeout
 
 
@@ -1779,7 +1789,7 @@ VIDEO_CARD_FIELD = 60
 VIDEO_ASPECT_LANDSCAPE = 1
 VIDEO_ASPECT_PORTRAIT = 2
 VIDEO_POLL_INTERVAL = 10
-VIDEO_TIMEOUT = 600
+VIDEO_TIMEOUT = 900
 VIDEO_MAX_BYTES = 100 << 20
 VIDEO_PLACEHOLDER_RE = re.compile(r"https?://googleusercontent\.com/generated_video_content/\d+")
 VIDEO_LINK_RE = re.compile(r"https?://\S+")
@@ -3903,8 +3913,14 @@ class GeminiWebClient:
         return outer, uuid_val
 
     def _encode_payload_video(self, prompt: str, model: str,
-                              aspect: int = VIDEO_ASPECT_LANDSCAPE) -> tuple[str, str]:
-        """Build the StreamGenerate payload the Gemini /videos page sends."""
+                              aspect: int = VIDEO_ASPECT_LANDSCAPE,
+                              file_ids: list | None = None) -> tuple[str, str]:
+        """Build the StreamGenerate payload the Gemini /videos page sends.
+
+        file_ids 是已经上传到谷歌的文件标识（图生视频的首帧/参考图）。第 3 格就是
+        聊天路径放附件的位置（见 _encode_payload 的 message_content），视频页同样用它：
+        不填这一格，图片就只是躺在本地，上游收到的是纯文本。
+        """
         DEFAULT_METADATA = ["", "", "", None, None, None, None, None, None, ""]
         mn = _model_number(model, self._model_table(), self.__dict__.get("_family_model"))
         uuid_val = str(uuid.uuid4()).upper()
@@ -3917,6 +3933,9 @@ class GeminiWebClient:
         message = [prompt]
         message.extend([None] * (10 - len(message)))
         message[1] = 0
+        if file_ids:
+            # 与聊天路径逐字节同构：[[[file_id], 文件名], ...]
+            message[3] = [[[fid], fname] for fid, fname in file_ids]
         message[6] = 0
         message[9] = video_options
         inner[0] = message
@@ -4115,6 +4134,7 @@ class GeminiWebClient:
         emitted_thoughts = ""    # 已 yield 出去的思维链前缀（逐帧增量用）
         last_images: list = []
         last_canvases: list = []  # Canvas 只出现在部分帧，保留最新非空（同 last_images）
+        last_videos: list = []    # 视频卡片同理：只出现在部分帧，保留最新非空
         # 规格 A.5：回答开头（规范化后）还是某条失败套话的前缀时先扣住正文、不发增量（思考照常发）。
         # 等整段收完再判就晚了：套话的前半句早已流给客户端，池也不能再换号。一旦分叉立即放行，
         # 之后不再检查 —— 只影响回答开头不超过最长套话长度的那一小段。
@@ -4128,6 +4148,7 @@ class GeminiWebClient:
         seen_thoughts = ""
         seen_images: list = []
         seen_canvases: list = []
+        seen_videos: list = []
         progressed = False
         # 距上一次进展（还没有进展就是距发请求）收到的心跳帧个数：每次进展清零。B.4 要在消息与 WARNING
         # 里写「这段等待期间」收到几个心跳，进展之前的心跳不属于最后这段卡住的等待。
@@ -4236,6 +4257,7 @@ class GeminiWebClient:
                         text, conv, thoughts = _extract_text_from_wrb(elem)
                         imgs = self._images_from_wrb(elem)
                         cvs = self._canvases_from_wrb(elem)
+                        vids = self._videos_from_wrb(elem)
                         advanced = False
                         if text and text != seen_text:
                             seen_text, advanced = text, True
@@ -4245,6 +4267,10 @@ class GeminiWebClient:
                             seen_images, advanced = imgs, True
                         if cvs and cvs != seen_canvases:
                             seen_canvases, advanced = cvs, True
+                        if vids and vids != seen_videos:
+                            # 视频卡片到达也算「进展」：否则生成视频这一段会被当成卡住，
+                            # 到预算就抛 GenerationStalled，把已经出片的一轮判成失败。
+                            seen_videos, advanced = vids, True
                         if advanced:
                             progressed = True
                             last_progress = loop.time()
@@ -4273,6 +4299,8 @@ class GeminiWebClient:
                         if cvs:
                             _warn_if_canvas_list_shrank(last_canvases, cvs)
                             last_canvases = cvs
+                        if vids:
+                            last_videos = vids
                         if text is None:
                             continue
                         # last_text 始终存原始累积文本，供收尾 _finalize_stream 统一过滤占位串。
@@ -4318,7 +4346,7 @@ class GeminiWebClient:
             await _abort_transport()
 
         final = await self._finalize_stream(last_text, last_conv, last_images, last_thoughts,
-                                            last_canvases)
+                                            last_canvases, last_videos, prompt)
         # 整段正文命中套话（且无图、回声保护不成立）→ 按上游失败抛出。判定与非流式同一个纯函数。
         # 一直扣着到流结束是常见情形：正文一个字都没发出去，池还能换号（没发过思考的话）、路由可以兜底。
         # 已经放行过的流按理不会命中（帧是累积式的，分叉之后正文只会变长），唯一的例外是非累积的替换帧
@@ -4367,8 +4395,29 @@ class GeminiWebClient:
         except Exception:
             return []
 
+    def _videos_from_wrb(self, elem: list) -> list:
+        """从单个 wrb.fr 帧提取视频卡片（复用 _extract_generated_videos）。
+
+        视频卡片和图片、Canvas 一样只出现在部分帧、最后一帧常常只有正文，所以调用方
+        要「保留最新非空」而不是每帧覆盖。过去流式循环压根不看这一格，于是「让 Gemini
+        出视频」的回答在 API 侧是一条空正文 —— 上游真出片了，客户端却看到"无响应内容"。
+        """
+        try:
+            if not isinstance(elem, list) or len(elem) < 3 or elem[0] != "wrb.fr":
+                return []
+            payload = json.loads(elem[2]) if isinstance(elem[2], str) else None
+            if not isinstance(payload, list) or len(payload) < 5:
+                return []
+            cands = payload[4]
+            if not isinstance(cands, list) or not cands:
+                return []
+            return _extract_generated_videos(cands[0])
+        except Exception:
+            return []
+
     async def _finalize_stream(self, text: str, conv_id: str, images: list, thoughts: str = "",
-                               canvases: list | None = None) -> dict:
+                               canvases: list | None = None, videos: list | None = None,
+                               prompt: str = "") -> dict:
         """流式收尾：下载/存生成图、过滤占位 URL，组装与 _send_request 一致的 final 结果。
         thoughts 增量已由 generate_stream 循环内逐帧 yield（`{"type": "thoughts"}` 事件）；
         这里的 thoughts 是完整累积思维链，作为收尾兜底一次性带上（防漏发/防中途断连丢失）。
@@ -4385,12 +4434,40 @@ class GeminiWebClient:
             # 没有真图也必须剥：图片检索（而非生成）的回答里只有占位死链，
             # 这正是 _parse_output 无条件做、而这里过去漏掉的那一半。
             text = _strip_image_placeholders(text, images)
+        # 视频：卡片里的 URL 要带账号 Cookie 才下得动，客户端拿不走，所以在这里就下成字节，
+        # 由路由登记成本地任务再给一条本服务可下载的链接（否则客户端只会看到一个 401 死链）。
+        candidates = list(videos or [])
+        if not candidates and not text.strip() and not result_images and conv_id \
+                and maybe_video_generation_intent(prompt):
+            # 上游先只回「正在生成视频」这类没有正文的帧，成片卡片要过一会儿才出现：
+            # 按会话轮询到出片，别把这段等待当成「模型没回答」。
+            candidates = await self._wait_for_video(conv_id, VIDEO_POLL_INTERVAL, VIDEO_TIMEOUT)
+        result_videos: list = []
+        if candidates:
+            try:
+                result_videos = [await self._video_bytes(candidates[0])]
+            except VideoGenerationError as e:
+                # 视频确实生成了、只是没取回来：正文必须说清楚，不能又变成空响应。
+                note = f"（视频已生成，但取回失败：{e.message}）"
+                text = (text.strip() + "\n\n" + note) if text.strip() else note
         return {
             "type": "final",
             "text": text,
             "conversation_id": conv_id,
             "images": result_images,
             "thoughts": thoughts,
+            "videos": result_videos,
+        }
+
+    async def _video_bytes(self, video: dict) -> dict:
+        """把一张视频卡片下成 MP4 字节，结构直接对齐 video_jobs.complete 的入参。"""
+        data = await self._download_generated_video(video["url"])
+        return {
+            "data": data,
+            "mime": video.get("mime") or "video/mp4",
+            "width": video.get("width"),
+            "height": video.get("height"),
+            "duration": video.get("duration") or 0,
         }
 
     async def _send_request(self, prompt: str, model: str, conversation_id: str = "",
@@ -4567,6 +4644,7 @@ class GeminiWebClient:
         aspect: int = VIDEO_ASPECT_LANDSCAPE,
         poll_interval: float = VIDEO_POLL_INTERVAL,
         timeout: float = VIDEO_TIMEOUT,
+        attachments: list | None = None,
     ) -> dict:
         """Generate one Gemini Web video and return its MP4 bytes and metadata.
 
@@ -4592,7 +4670,19 @@ class GeminiWebClient:
                     break
             else:
                 model = "gemini-pro"
-        payload, request_id = self._encode_payload_video(prompt, model, aspect)
+        # 图生视频：把首帧/参考图上传到谷歌，拿到文件标识后填进 payload 的附件位。
+        # 上传走账号自己的会话（Cookie + push_id），失败就退回纯文本，别让整条任务挂掉。
+        file_ids = None
+        if attachments:
+            from app.core.file_upload import upload_files
+            base_headers = self._get_headers("POST")
+            file_ids = await upload_files(
+                self._http, self._upload_cookies(), base_headers, self._push_id, attachments,
+                impersonate=self._current_target,
+            )
+            if not file_ids:
+                logger.warning("All video attachments failed to upload, falling back to text-only")
+        payload, request_id = self._encode_payload_video(prompt, model, aspect, file_ids)
         form_data = {"at": self._session_token, "f.req": payload}
         headers = self._get_headers("POST", content_type="application/x-www-form-urlencoded")
         headers.update(

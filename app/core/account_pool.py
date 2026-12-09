@@ -1596,8 +1596,12 @@ class AccountPool:
                     await self.release(account, success=False)
 
     async def generate_video(self, prompt: str, model: str, aspect: int = 1,
-                             poll_interval: float = 10, timeout: float = 600) -> dict:
+                             poll_interval: float = 10, timeout: float = 600,
+                             attachments: list | None = None) -> dict:
         """Generate one video on the selected account, with the same failover rules.
+
+        attachments 是图生视频的首帧/参考图（与聊天路径同一套结构），透传给账号客户端；
+        上传要账号的 Cookie 与 push_id，所以只能在这一层往下传。
 
         A video job is long (typically 1-2 minutes), so it holds the account's
         concurrency slot until the MP4 is downloaded. Gemini Web itself rejects
@@ -1617,7 +1621,7 @@ class AccountPool:
             released = False
             try:
                 result = await account.client.generate_video(
-                    prompt, model, aspect, poll_interval, timeout
+                    prompt, model, aspect, poll_interval, timeout, attachments
                 )
                 live_metrics.record_request(model, (time.time() - t0) * 1000)
                 await self.release(account, success=True)
