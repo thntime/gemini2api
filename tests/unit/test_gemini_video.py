@@ -376,3 +376,60 @@ def test_video_intent_raises_generate_budget_to_video_timeout():
     assert generate_timeout_for_family("pro", "生成一个3秒的小视频，小鱼在水里游") >= 900
     assert generate_timeout_for_family("pro", "帮我写一段排序算法") == 300
     assert generate_timeout_for_family("flash", "画一张猫的图片") >= 180
+
+def test_finalize_stream_polls_when_the_video_card_arrives_late():
+    """用户实测的那一轮：流结束时正文和卡片都没有，成片过一会儿才出现在会话里。
+
+    这种情况必须按会话轮询到出片，不能当成「模型没回答」直接收工。
+    """
+    from app.core.gemini_client import VIDEO_TIMEOUT
+
+    client = object.__new__(GeminiWebClient)
+    polled = []
+
+    async def fake_wait(conversation_id, poll_interval, timeout):
+        polled.append((conversation_id, timeout))
+        return [{"url": VIDEO_URL, "mime": "video/mp4", "width": 1280, "height": 720,
+                 "duration": 4}]
+
+    async def fake_download(url):
+        return MP4
+
+    client._wait_for_video = fake_wait
+    client._download_generated_video = fake_download
+    final = asyncio.run(client._finalize_stream("", "c_late", [], "", None, [], "生成一个小视频"))
+    assert polled == [("c_late", VIDEO_TIMEOUT)]
+    assert polled[0][1] >= 900
+    assert final["videos"][0]["data"] == MP4
+
+
+def test_finalize_stream_does_not_poll_for_an_ordinary_text_question():
+    """普通问题不该白等 15 分钟：没有视频意图时一次都不轮询。"""
+    client = object.__new__(GeminiWebClient)
+    polled = []
+
+    async def fake_wait(conversation_id, poll_interval, timeout):
+        polled.append(conversation_id)
+        return []
+
+    client._wait_for_video = fake_wait
+    final = asyncio.run(client._finalize_stream("", "c_text", [], "", None, [], "帮我写一段排序算法"))
+    assert polled == []
+    assert final["videos"] == []
+
+
+def test_finalize_stream_reports_download_failure_instead_of_empty_text():
+    """卡片有了但成片取不回来时，正文必须说明白，不能又变成一条空响应。"""
+    from app.core.gemini_client import VideoGenerationError
+
+    client = object.__new__(GeminiWebClient)
+
+    async def failing_download(url):
+        raise VideoGenerationError("download_failed", "upstream 403")
+
+    client._download_generated_video = failing_download
+    card = {"url": VIDEO_URL, "mime": "video/mp4", "width": 1280, "height": 720, "duration": 4}
+    final = asyncio.run(client._finalize_stream("", "c_1", [], "", None, [card], "生成一个视频"))
+    assert final["videos"] == []
+    assert final["text"].strip(), "取回失败时正文不能是空的"
+    assert "取回失败" in final["text"]
