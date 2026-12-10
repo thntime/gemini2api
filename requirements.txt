@@ -9,3 +9,6 @@ sse-starlette==2.3.3
 slowapi==0.1.9
 httpx==0.27.0
 psutil==6.1.1
+# /v1/videos 的 multipart 入参（OpenAI SDK 传参考图走这条）：Starlette 的 request.form()
+# 依赖它，缺了会直接抛错。
+python-multipart==0.0.34

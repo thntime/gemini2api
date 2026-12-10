@@ -549,7 +549,7 @@ Gemini Web 的视频生成是**异步任务**：建任务 → 轮询 → 下载�
 | `size` | string | 否 | `1280x720`（默认）或 `720x1280` |
 | `aspect_ratio` | string | 否 | 传 `9:16` 等价于 `size=720x1280` |
 | `seconds` | string / number | 否 | 记录用，默认 `10`；实际时长由上游决定 |
-| `input_reference` | string | 否 | **图生视频**的首帧/参考图：http(s) URL 或 `data:image/png;base64,...`。非法值直接 400，不会被静默忽略 |
+| `input_reference` | string | 否 | **图生视频**的首帧/参考图：http(s) URL 或 `data:image/png;base64,...`。非法值直接 400，不会被静默忽略。用 `multipart/form-data` 时这一项也可以是文件 |
 
 **图生视频示例**：
 
@@ -570,6 +570,18 @@ curl -X POST http://localhost:5918/v1/videos \
 curl http://localhost:5918/v1/videos/video_xxxx -H "Authorization: Bearer sk-你的API密钥"
 curl -o out.mp4 http://localhost:5918/v1/videos/video_xxxx/content -H "Authorization: Bearer sk-你的API密钥"
 ```
+
+**用 multipart 传图**（OpenAI SDK 走这条）：
+
+```bash
+curl -X POST http://localhost:5918/v1/videos \
+  -H "Authorization: Bearer sk-你的API密钥" \
+  -F "prompt=小鱼在水中游" \
+  -F "size=720x1280" \
+  -F "input_reference=@fish.png;type=image/png"
+```
+
+两种传图入口（JSON 的 URL/data URI 与 multipart 文件）在服务端走同一条解析，最终送给上游的附件完全一致。
 
 **超时与失败码**：
 

@@ -9,7 +9,7 @@ import logging
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from app.core.account_pool import account_pool as gemini_client
 from app.core.gemini_client import (
@@ -46,6 +46,43 @@ def _input_attachments(value: str | None) -> list[dict]:
     if att is None:
         raise ValueError("input_reference must be an http(s) URL or a base64 data URI")
     return [att]
+
+
+async def _read_create_request(request: Request) -> tuple[VideoCreateRequest, list[dict]]:
+    """解析建任务请求：JSON 与 multipart/form-data 两种入口都收。
+
+    OpenAI SDK 传参考图走 multipart（input_reference 是文件），new-api 与 curl 更常用
+    JSON。两条入口产出的附件描述必须一致，否则同一张图会走出两种行为。
+    """
+    ctype = (request.headers.get("content-type") or "").lower()
+    if ctype.startswith("multipart/form-data"):
+        form = await request.form()
+        fields = {}
+        for key in ("prompt", "model", "size", "aspect_ratio", "seconds"):
+            value = form.get(key)
+            if isinstance(value, str) and value.strip():
+                fields[key] = value
+        req = VideoCreateRequest(**fields)
+        upload = form.get("input_reference")
+        if upload is not None and not isinstance(upload, str):
+            data = await upload.read()
+            if not data:
+                raise ValueError("input_reference file is empty")
+            return req, [{
+                "data": data,
+                "filename": upload.filename or "input_reference",
+                "mime": upload.content_type or "",
+            }]
+        # 表单里也可能直接把 URL / data URI 当字符串传，与 JSON 走同一条解析。
+        return req, _input_attachments(upload if isinstance(upload, str) else None)
+    try:
+        body = await request.json()
+    except Exception as exc:
+        raise ValueError("request body must be JSON or multipart/form-data") from exc
+    if not isinstance(body, dict):
+        raise ValueError("request body must be a JSON object")
+    req = VideoCreateRequest(**body)
+    return req, _input_attachments(req.input_reference)
 
 
 def _video_size(request: VideoCreateRequest) -> str:
@@ -87,19 +124,30 @@ async def _run_video(job_id: str, prompt: str, model: str, aspect: int,
 
 
 @router.post("/videos")
-async def create_video(req: VideoCreateRequest, request: Request):
+async def create_video(request: Request):
+    try:
+        req, attachments = await _read_create_request(request)
+    except ValidationError as e:
+        first = (e.errors() or [{}])[0]
+        loc = ".".join(str(part) for part in first.get("loc", ()) if part != "body")
+        detail = first.get("msg", "validation error")
+        return JSONResponse(
+            status_code=400,
+            content={"error": {
+                "message": f"invalid request: {loc}: {detail}" if loc else f"invalid request: {detail}",
+                "type": "invalid_request_error",
+            }},
+        )
+    except ValueError as e:
+        return JSONResponse(
+            status_code=400,
+            content={"error": {"message": str(e), "type": "invalid_request_error"}},
+        )
     prompt = (req.prompt or "").strip()
     if not prompt:
         return JSONResponse(
             status_code=400,
             content={"error": {"message": "prompt is required", "type": "invalid_request_error"}},
-        )
-    try:
-        attachments = _input_attachments(req.input_reference)
-    except ValueError as e:
-        return JSONResponse(
-            status_code=400,
-            content={"error": {"message": str(e), "type": "invalid_request_error"}},
         )
     size = _video_size(req)
     seconds = str(req.seconds or "10")

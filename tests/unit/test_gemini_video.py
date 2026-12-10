@@ -466,3 +466,71 @@ def test_non_stream_chat_turns_video_only_reply_into_a_download_link(client, mon
     got = client.get(f"/v1/videos/{video_id}/content", headers=AUTH)
     assert got.status_code == 200, got.text
     assert got.content == MP4
+
+def _wait_job(client, job_id, seconds=3.0):
+    """等一个视频任务跑到终态（测试里用，别让后台任务泄漏到下一条用例）。"""
+    deadline = time.time() + seconds
+    job = None
+    while time.time() < deadline:
+        job = client.get(f"/v1/videos/{job_id}", headers=AUTH).json()
+        if job.get("status") in ("completed", "failed"):
+            return job
+        time.sleep(0.02)
+    return job
+
+
+def test_video_router_accepts_multipart_file_and_matches_json_attachment(client, monkeypatch):
+    """OpenAI SDK 传参考图走 multipart：必须与 JSON 的 data URI 得到同一份附件。"""
+    seen = []
+
+    async def fake_generate_video(prompt, model, aspect, attachments=None):
+        seen.append(attachments)
+        return {"data": MP4, "mime": "video/mp4", "width": 1280, "height": 720,
+                "duration": 4, "conversation_id": "c_test"}
+
+    monkeypatch.setattr(videos.gemini_client, "generate_video", fake_generate_video)
+    img = b"\x89PNG\r\n\x1a\n" + b"reference-image-bytes"
+
+    multipart = client.post(
+        "/v1/videos", headers=AUTH,
+        data={"prompt": "A cat", "size": "1280x720"},
+        files={"input_reference": ("cat.png", img, "image/png")},
+    )
+    assert multipart.status_code == 200, multipart.text
+    _wait_job(client, multipart.json()["id"])
+
+    data_uri = "data:image/png;base64," + base64.b64encode(img).decode()
+    as_json = client.post("/v1/videos", headers=AUTH,
+                          json={"prompt": "A cat", "size": "1280x720",
+                                "input_reference": data_uri})
+    assert as_json.status_code == 200, as_json.text
+    _wait_job(client, as_json.json()["id"])
+
+    assert len(seen) == 2 and seen[0] and seen[1]
+    by_upload, by_data_uri = seen[0][0], seen[1][0]
+    # 两条入口必须把同一张图原样送到生成层
+    assert by_upload["data"] == by_data_uri["data"] == img
+    assert by_upload["mime"] == by_data_uri["mime"] == "image/png"
+
+    # 上传拿到的 file_id 进 payload 后，两种入参的第 3 格结构完全一致
+    class Stub:
+        _family_model = None
+
+        def _model_table(self):
+            return GEMINI_MODELS
+
+    payloads = []
+    for att in (by_upload, by_data_uri):
+        payload, _ = GeminiWebClient._encode_payload_video(
+            Stub(), "A cat", "gemini-auto", VIDEO_ASPECT_LANDSCAPE, [("fid-1", att["filename"])]
+        )
+        payloads.append(json.loads(json.loads(payload)[1])[0][3])
+    assert payloads[0][0][0] == payloads[1][0][0] == ["fid-1"]
+
+
+def test_video_router_rejects_multipart_without_prompt(client):
+    """multipart 入口也要守同一条校验：没 prompt 就是 400。"""
+    resp = client.post("/v1/videos", headers=AUTH,
+                       files={"input_reference": ("cat.png", b"x", "image/png")})
+    assert resp.status_code == 400, resp.text
+    assert "prompt" in resp.text
