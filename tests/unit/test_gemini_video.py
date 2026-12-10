@@ -534,3 +534,63 @@ def test_video_router_rejects_multipart_without_prompt(client):
                        files={"input_reference": ("cat.png", b"x", "image/png")})
     assert resp.status_code == 400, resp.text
     assert "prompt" in resp.text
+
+# ---------------------------------------------------------------------------
+# 真机报文：视频「正在生成」状态帧（2026-12-10 从 thntime.fun 抓取）
+# ---------------------------------------------------------------------------
+
+_STATUS_TEXT = "正在生成视频，这可能需要几分钟时间，请稍后回来查看完成状态。"
+_CONV = "c_dc47159b447415db"
+_REQ = "r_68542f5a2d941b56"
+
+
+def _status_payload() -> list:
+    # 与线上同构：进度条在字段 7，第二格是 video_generation 标记（内层细节解析器不看）。
+    chip = [_STATUS_TEXT, ["video_generation", [None, None, "视频生成", THUMB_URL, 1]]]
+    return [None, [_CONV, _REQ], {"7": chip, "44": True}]
+
+
+def _status_body() -> str:
+    """与线上逐字节同构的三帧：进度条 → 提示词回执 → 收尾。"""
+    record = json.dumps([
+        ["wrb.fr", None, json.dumps(_status_payload())],
+        ["wrb.fr", None, json.dumps([None, [_CONV, _REQ], {"11": ["生成水中游鱼"], "44": True}])],
+        ["wrb.fr", None, json.dumps([None, [_CONV, _REQ], {"44": True, "46": [_CONV, ""], "52": []}])],
+        ["di", 3724],
+    ])
+    return ")]}'\n\n" + record + "\n"
+
+
+def test_video_status_frame_still_yields_conversation_id():
+    """真机：视频「正在生成」帧只有 3 个元素，过去被 len<5 整帧跳过，会话 id 一起丢了。"""
+    from app.core.gemini_client import _extract_text_from_wrb
+
+    elem = ["wrb.fr", None, json.dumps(_status_payload())]
+    text, conv, thoughts = _extract_text_from_wrb(elem)
+    assert text is None
+    assert _CONV in conv, conv
+    assert thoughts == ""
+
+
+def test_parse_output_keeps_conversation_and_status_from_short_frames():
+    """非流式同样要留住会话 id 与进度文案，否则既没法轮询也没话可说。"""
+    client = object.__new__(GeminiWebClient)
+    result = client._parse_output(_status_body())
+    assert result["text"] == ""
+    assert result["videos"] == []
+    assert _CONV in (result["conversation_id"] or ""), result["conversation_id"]
+    assert result["video_status"] == _STATUS_TEXT
+
+
+def test_finalize_stream_returns_pending_note_when_video_never_arrives():
+    """轮询到底也没等到成片：正文要给上游的进度文案，不能是空字符串。"""
+    client = object.__new__(GeminiWebClient)
+
+    async def fake_wait(conversation_id, poll_interval, timeout):
+        return []
+
+    client._wait_for_video = fake_wait
+    final = asyncio.run(client._finalize_stream("", _CONV, [], "", None, [],
+                                                "生成一个小视频", _STATUS_TEXT))
+    assert final["videos"] == []
+    assert final["text"] == _STATUS_TEXT

@@ -2493,6 +2493,28 @@ def _response_conversation_metadata(payload: list) -> list | None:
     return _normalize_conversation_metadata([cid, rid, rcid])
 
 
+def _video_status_note(payload: list) -> str:
+    """视频生成中的进度条文案（payload[2]["7"]），例如「正在生成视频，这可能需要几分钟…」。
+
+    实测这种帧**只有 3 个元素**：`[null, ["c_…", "r_…"], {"7": [...]}]` —— 候选数组
+    payload[4] 根本不存在，正文自然是空的。过去两条解析路径都以 `len(payload) < 5`
+    整帧跳过，于是会话 id 和进度文案一起丢掉：既没法按会话轮询，用户也只能看到空响应。
+    """
+    if not isinstance(payload, list) or len(payload) < 3:
+        return ""
+    body = payload[2]
+    if not isinstance(body, dict):
+        return ""
+    chip = body.get("7")
+    if not isinstance(chip, list) or not chip or not isinstance(chip[0], str):
+        return ""
+    marker = chip[1] if len(chip) > 1 else None
+    # 只认视频生成这一种进度条；别的状态条（搜索、深度研究）不当视频处理。
+    if isinstance(marker, list) and marker and marker[0] != "video_generation":
+        return ""
+    return chip[0].strip()
+
+
 def _extract_text_from_wrb(elem: list) -> tuple[str | None, str, str]:
     """从单个 wrb.fr 帧提取 (累积文本, 会话元数据, 思维链)。非文本帧返回 (None, "", "")。
     文本路径 payload[4][0][1][0]；会话元数据是 encode_conversation_metadata 编出来的
@@ -2507,11 +2529,13 @@ def _extract_text_from_wrb(elem: list) -> tuple[str | None, str, str]:
         if not isinstance(rp, str):
             return None, "", ""
         payload = json.loads(rp)
-        if not isinstance(payload, list) or len(payload) < 5:
+        if not isinstance(payload, list):
             return None, "", ""
+        # 会话元数据先取：视频「正在生成」那种状态帧只有 3 个元素、没有候选数组，
+        # 但 payload[1] 里已经有会话 id —— 拿不到它就没法按会话轮询成片。
         conv = encode_conversation_metadata(_response_conversation_metadata(payload))
+        cands = payload[4] if len(payload) > 4 else None
         text = None
-        cands = payload[4]
         c0 = None
         if isinstance(cands, list) and cands:
             c0 = cands[0]
@@ -4135,6 +4159,7 @@ class GeminiWebClient:
         last_images: list = []
         last_canvases: list = []  # Canvas 只出现在部分帧，保留最新非空（同 last_images）
         last_videos: list = []    # 视频卡片同理：只出现在部分帧，保留最新非空
+        last_video_note = ""      # 视频「正在生成」进度文案（短帧里的字段 7）
         # 规格 A.5：回答开头（规范化后）还是某条失败套话的前缀时先扣住正文、不发增量（思考照常发）。
         # 等整段收完再判就晚了：套话的前半句早已流给客户端，池也不能再换号。一旦分叉立即放行，
         # 之后不再检查 —— 只影响回答开头不超过最长套话长度的那一小段。
@@ -4258,6 +4283,9 @@ class GeminiWebClient:
                         imgs = self._images_from_wrb(elem)
                         cvs = self._canvases_from_wrb(elem)
                         vids = self._videos_from_wrb(elem)
+                        note = self._video_status_from_wrb(elem)
+                        if note:
+                            last_video_note = note
                         advanced = False
                         if text and text != seen_text:
                             seen_text, advanced = text, True
@@ -4346,7 +4374,7 @@ class GeminiWebClient:
             await _abort_transport()
 
         final = await self._finalize_stream(last_text, last_conv, last_images, last_thoughts,
-                                            last_canvases, last_videos, prompt)
+                                            last_canvases, last_videos, prompt, last_video_note)
         # 整段正文命中套话（且无图、回声保护不成立）→ 按上游失败抛出。判定与非流式同一个纯函数。
         # 一直扣着到流结束是常见情形：正文一个字都没发出去，池还能换号（没发过思考的话）、路由可以兜底。
         # 已经放行过的流按理不会命中（帧是累积式的，分叉之后正文只会变长），唯一的例外是非累积的替换帧
@@ -4415,9 +4443,19 @@ class GeminiWebClient:
         except Exception:
             return []
 
+    def _video_status_from_wrb(self, elem: list) -> str:
+        """从单个 wrb.fr 帧提取视频进度文案（短帧里 payload[2] 的字段 7）。"""
+        try:
+            if not isinstance(elem, list) or len(elem) < 3 or elem[0] != "wrb.fr":
+                return ""
+            payload = json.loads(elem[2]) if isinstance(elem[2], str) else None
+            return _video_status_note(payload) if isinstance(payload, list) else ""
+        except Exception:
+            return ""
+
     async def _finalize_stream(self, text: str, conv_id: str, images: list, thoughts: str = "",
                                canvases: list | None = None, videos: list | None = None,
-                               prompt: str = "") -> dict:
+                               prompt: str = "", pending_note: str = "") -> dict:
         """流式收尾：下载/存生成图、过滤占位 URL，组装与 _send_request 一致的 final 结果。
         thoughts 增量已由 generate_stream 循环内逐帧 yield（`{"type": "thoughts"}` 事件）；
         这里的 thoughts 是完整累积思维链，作为收尾兜底一次性带上（防漏发/防中途断连丢失）。
@@ -4437,7 +4475,7 @@ class GeminiWebClient:
         # 视频：卡片里的 URL 要带账号 Cookie 才下得动，客户端拿不走，所以在这里就下成字节，
         # 由路由登记成本地任务再给一条本服务可下载的链接（否则客户端只会看到一个 401 死链）。
         result_videos, video_note = await self._resolve_generated_videos(
-            videos, text, result_images, conv_id, prompt)
+            videos, text, result_images, conv_id, prompt, pending_note)
         if video_note:
             text = (text.strip() + "\n\n" + video_note) if text.strip() else video_note
         return {
@@ -4450,21 +4488,23 @@ class GeminiWebClient:
         }
 
     async def _resolve_generated_videos(self, videos, text, images, conv_id,
-                                        prompt) -> tuple[list, str]:
+                                        prompt, pending_note: str = "") -> tuple[list, str]:
         """把视频卡片变成可交付的字节；卡片迟到时按会话轮询到出片。
 
-        返回 (视频列表, 补充正文)。补充正文只在「确实生成了、但取不回来」时非空 ——
-        那种情况正文必须说清楚，绝不能又变成一条空响应（这次要修的就是这个病）。
+        返回 (视频列表, 补充正文)。补充正文只在两种情况下非空：确实生成了但取不回来，
+        或者轮询过却没等到成片（那时把上游的进度文案交出去，别留一条空响应）。
         流式收尾与非流式共用这一份，口径不会分叉。
         """
         candidates = list(videos or [])
+        polled = False
         if not candidates and not (text or "").strip() and not (images or []) and conv_id \
                 and maybe_video_generation_intent(prompt):
             # 上游先只回「正在生成视频」这类没有正文的帧，成片卡片要过一会儿才出现：
             # 按会话轮询到出片，别把这段等待当成「模型没回答」。
+            polled = True
             candidates = await self._wait_for_video(conv_id, VIDEO_POLL_INTERVAL, VIDEO_TIMEOUT)
         if not candidates:
-            return [], ""
+            return [], (pending_note if polled else "")
         try:
             return [await self._video_bytes(candidates[0])], ""
         except VideoGenerationError as e:
@@ -4559,7 +4599,8 @@ class GeminiWebClient:
         video_list, video_note = await self._resolve_generated_videos(
             result.get("videos") or [], result.get("text") or "",
             result.get("images") or [],
-            _video_conversation_id(result.get("conversation_id") or ""), prompt)
+            _video_conversation_id(result.get("conversation_id") or ""), prompt,
+            result.get("video_status") or "")
         if video_list or video_note:
             result["videos"] = video_list
             if video_note:
@@ -4850,6 +4891,7 @@ class GeminiWebClient:
         images: list[dict] = []
         canvases: list[dict] = []
         videos: list[dict] = []
+        video_status = ""
 
         for line in lines:
             line = line.strip()
@@ -4880,9 +4922,18 @@ class GeminiWebClient:
                     payload = json.loads(raw_payload)
                 except (json.JSONDecodeError, TypeError):
                     continue
-                if not isinstance(payload, list) or len(payload) < 5:
+                if not isinstance(payload, list):
                     continue
-
+                # 会话元数据与视频进度条在短帧里同样有：视频「正在生成」帧只有 3 个元素、
+                # 没有候选数组。放在 len<5 早退之前取，否则会话 id 和进度文案一起丢。
+                meta = _response_conversation_metadata(payload)
+                if meta:
+                    conv_meta = meta
+                note = _video_status_note(payload)
+                if note:
+                    video_status = note
+                if len(payload) < 5:
+                    continue
                 candidates = payload[4]
                 if not isinstance(candidates, list) or not candidates:
                     continue
@@ -4921,7 +4972,8 @@ class GeminiWebClient:
         text_content = _strip_image_placeholders(text_content, images)
 
         return {"text": text_content, "conversation_id": encode_conversation_metadata(conv_meta),
-                "images": images, "thoughts": thoughts_content, "videos": videos}
+                "images": images, "thoughts": thoughts_content, "videos": videos,
+                "video_status": video_status}
 
     @staticmethod
     def _extract_generated_images(candidate: list) -> list[dict]:
