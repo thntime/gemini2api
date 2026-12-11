@@ -528,6 +528,59 @@ curl -X POST http://localhost:5918/openai/v1/images/generations \
 > [!TIP]
 > 三家对话接口（OpenAI / Claude / Gemini）检测到生成图片时，也会自动将图片嵌入回复中（OpenAI 用 markdown 图片语法、Claude 用 image block、Gemini 用 inlineData）。
 
+### POST /openai/v1/images/edits
+
+带参考图改图（图改图）：把一张或多张参考图与修改指令一起交给 Gemini，返回改好的图片（口径与 `/images/generations` 一致，默认 `b64_json`）。也可使用裸路径 `/v1/images/edits`。
+
+**请求体**（`application/json`）：
+
+| 参数 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `model` | string | 是 | 模型名称，如 `gemini-pro` |
+| `prompt` | string | 是 | 怎么改，如「把背景换成海边」；没有明确改图意图时服务端会补 `Edit the provided image:` 前缀 |
+| `image` | string \| string[] | 是 | 参考图，至少一张：data URI（`data:image/png;base64,...`）或 http(s) URL |
+| `size` | string | 否 | Gemini 固定尺寸，忽略（不报错） |
+| `n` | number | 否 | 期望张数，默认 1；超过实际返回张数时按实际张数返回 |
+| `response_format` | string | 否 | `b64_json`（默认）或 `url`。`url` 会降级成 `data:` URI——lh3 直链客户端访问会 403 |
+
+**请求示例**：
+
+```bash
+curl -X POST http://localhost:5918/v1/images/edits \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer sk-你的API密钥" \
+  -d '{
+    "model": "gemini-pro",
+    "prompt": "把背景换成海边",
+    "image": ["data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAA..."]
+  }'
+```
+
+也支持 OpenAI SDK 常用的 `multipart/form-data`：`image` 作为文件字段（可重复传多张），`prompt`、`model`、`size`、`n`、`response_format` 作为普通表单字段。
+
+```bash
+curl -X POST http://localhost:5918/v1/images/edits \
+  -H "Authorization: Bearer sk-你的API密钥" \
+  -F "model=gemini-pro" \
+  -F "prompt=把背景换成海边" \
+  -F "image=@ref.png;type=image/png"
+```
+
+**响应**：与 `/images/generations` 相同。
+
+```json
+{
+  "created": 1715970000,
+  "data": [
+    {
+      "b64_json": "iVBORw0KGgoAAAANSUhEUgAA..."
+    }
+  ]
+}
+```
+
+**错误**：`prompt` 为空或没有 `image` → `400` `invalid_request_error`；生成结果里没有图片 → `502` `image_generation_failed`；`RuntimeError` / `ValueError` → `500` `api_error`；超时 `504` `timeout_error`，上游 HTTP 错误按原状态码返回。
+
 ### 视频生成（OpenAI Videos 形状）
 
 Gemini Web 的视频生成是**异步任务**：建任务 → 轮询 → 下载成片。形状对齐 OpenAI Sora 2 的 `/v1/videos`，OpenAI SDK 与 New API 的 openai_video 渠道可直接调用。也可使用裸路径 `/v1/videos`。

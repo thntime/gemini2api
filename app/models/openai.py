@@ -115,6 +115,18 @@ class ImageGenerationRequest(BaseModel):
     user: str | None = None
 
 
+class ImageEditRequest(BaseModel):
+    """OpenAI 兼容的图改图请求：prompt + 至少一张参考图。"""
+    prompt: str
+    model: str
+    # 参考图：data URI 或 http(s) URL，单张（str）与多张（list）都收。
+    image: str | list[str] | None = None
+    n: int = 1
+    size: str | None = None          # Gemini 固定尺寸，忽略；保留兼容
+    response_format: str = "b64_json"  # b64_json（默认，因 lh3 URL 客户端 403）| url
+    user: str | None = None
+
+
 class ImageData(BaseModel):
     b64_json: str | None = None
     url: str | None = None

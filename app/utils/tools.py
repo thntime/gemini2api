@@ -115,6 +115,53 @@ def is_image_generation_intent(text: str) -> bool:
     return bool(_ASCII_INTENT_RE.search(low))
 
 
+# 「改图」意图的关键词（/v1/images/edits 专用）。判错方向与生图那张表相反：
+# 调用这条判断时用户已经交了参考图，漏判只是多补一句 "Edit the provided image:" 前缀，
+# 代价极小；误判则是不补前缀、把修改指令直接发给 Gemini。所以这里宁可比生图表宽。
+_IMAGE_EDIT_PATTERNS = (
+    # 中文：改/换/删/加/风格化这类明确的修改动作用词
+    "修改", "改写", "改一下", "改一改", "改成", "改为", "改掉", "改图", "改这张", "改下",
+    "换一下", "换成", "换个", "换一个", "换一张", "换张", "换背景", "背景换", "换掉", "替换",
+    "编辑", "重绘", "重新画", "修图", "精修", "美化", "调色", "调整", "变形", "变成", "转成",
+    "去掉", "去除", "除去", "删除", "抹掉", "擦掉", "抠图", "扩图", "裁剪", "旋转", "放大", "缩小",
+    "加上", "加个", "添加", "增加", "补上", "合成", "上色", "换装", "换衣服", "风格化", "保留",
+    # 英文：编辑动作 + 常见的「改这张图」表达
+    "edit", "modify", "change", "replace", "remove", "erase", "delete", "swap",
+    "turn", "transform", "restyle", "recolor", "recolour", "retouch", "inpaint", "outpaint",
+    "upscale", "crop", "extend", "expand", "background", "foreground", "make it", "give it",
+    "put a", "put the", "take out", "get rid of",
+)
+
+
+def _build_ascii_edit_intent_re() -> re.Pattern[str]:
+    """把英文改图模式编译成带 \\b 词边界的正则（与 _build_ascii_intent_re 同一个理由）。
+
+    alts 为空时绝不能 re.compile("")——那会匹配任意字符串，等于永远不补编辑前缀。
+    """
+    alts = [re.escape(p) for p in _IMAGE_EDIT_PATTERNS if p.isascii()]
+    if not alts:
+        return re.compile(r"(?!)")  # 永不匹配，安全侧兜底
+    return re.compile(rf"\b(?:{'|'.join(alts)})\b")
+
+
+_ASCII_EDIT_INTENT_RE = _build_ascii_edit_intent_re()
+_CJK_EDIT_INTENT_PATTERNS = tuple(p for p in _IMAGE_EDIT_PATTERNS if not p.isascii())
+
+
+def is_image_edit_intent(text: str) -> bool:
+    """判断 prompt 是否已经明确表达了「改这张图」的意图（/v1/images/edits 专用）。
+
+    与 is_image_generation_intent 同风格：中文按子串、英文按 \\b 词边界匹配。
+    没命中时由路由补 "Edit the provided image:" 前缀，保证 Gemini 走改图而不是另画一张。
+    """
+    if not text:
+        return False
+    low = text.lower()
+    if any(p in low for p in _CJK_EDIT_INTENT_PATTERNS):
+        return True
+    return bool(_ASCII_EDIT_INTENT_RE.search(low))
+
+
 # 宽松版：图像名词 + 产出动词的组合。用于「流式分流」兜底——
 # 误判只是让该请求走非流式 buffered（慢一点点），代价极小；
 # 但能兜住关键词没精确覆盖的生图表达，避免漏网走真流式导致图在文字后。

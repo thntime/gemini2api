@@ -397,3 +397,32 @@ class TestGeminiEndpointKeepsTools:
         )
         assert r.status_code == 200, r.text
         assert _TOOLS_MARKER not in seen["prompt"]
+
+
+# --------------------------------------------------------------------------
+# 5. 改图意图（/v1/images/edits 专用）
+# --------------------------------------------------------------------------
+# 与生图意图同一套匹配思路，但判错代价相反：调用方一定已经带了参考图，漏判只是多补一句
+# "Edit the provided image:" 前缀，所以词表刻意放宽；不必像生图表那样排除习语。
+
+class TestImageEditIntent:
+    @pytest.mark.parametrize("text", [
+        "把背景换成海边",
+        "把猫去掉",
+        "修改一下这张图的颜色",
+        "edit this photo",
+        "change the background to a beach",
+        "restyle it as an anime frame",
+        "remove the watermark",
+    ])
+    def test_explicit_edit_requests_are_recognised(self, text):
+        assert tools.is_image_edit_intent(text) is True
+
+    @pytest.mark.parametrize("text", [
+        "",
+        "a cat",
+        "一只猫",
+        "同一只猫，站在窗台上",        # 未命中词表也无妨：路由补前缀即可
+    ])
+    def test_plain_descriptions_are_not_edit_intent(self, text):
+        assert tools.is_image_edit_intent(text) is False

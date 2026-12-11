@@ -8,6 +8,7 @@ from typing import AsyncGenerator
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import ValidationError
 
 from app.core.auth import STATIC_EXTENSIONS
 
@@ -36,11 +37,13 @@ from app.models.openai import (
     ChatRequest, ChatResponse, Choice, ChoiceMessage,
     StreamChunk, StreamChoice, StreamDelta,
     ModelList, ModelInfo, UsageInfo,
-    ImageGenerationRequest, ImageData, ImageResponse,
+    ImageGenerationRequest, ImageData, ImageResponse, ImageEditRequest,
 )
-from app.utils.tools import (build_tool_prompt, estimate_tokens, is_image_generation_intent,
-                             is_malformed_tool_result, parse_tool_response_with_retry)
-from app.utils.prompt import build_prompt_from_messages, extract_attachments, last_user_text
+from app.utils.tools import (build_tool_prompt, estimate_tokens, is_image_edit_intent,
+                             is_image_generation_intent, is_malformed_tool_result,
+                             parse_tool_response_with_retry)
+from app.utils.prompt import (build_prompt_from_messages, extract_attachments, last_user_text,
+                              _parse_image_url)
 from app.core.limiter import limiter, dynamic_rate_limit, rate_limit_exempt
 
 logger = logging.getLogger(__name__)
@@ -1302,6 +1305,122 @@ async def _stream_response_buffered(prompt: str, model: str, has_tools: bool, ge
 
 
 
+# ---------------------------------------------------------------------------
+# 图片接口（/images/generations 与 /images/edits）共用
+# ---------------------------------------------------------------------------
+
+def _image_data_response(images: list, n: int | None, response_format: str | None) -> ImageResponse:
+    """把 Gemini 返回的图片按 OpenAI 口径打包。
+
+    response_format=url 时一律降级成 data URI：lh3 直链客户端直接访问会 403。
+    这是既有口径（generations 与 edits 共用），别只在一处改。
+    """
+    count = max(1, min(n or 1, len(images)))
+    fmt = (response_format or "b64_json").lower()
+    data = []
+    for img in images[:count]:
+        if fmt == "url":
+            # 无本地存储时降级为 data URI（保证可用）
+            data.append(ImageData(url=f"data:{img['mime']};base64,{img['b64']}"))
+        else:
+            data.append(ImageData(b64_json=img["b64"]))
+    return ImageResponse(data=data)
+
+
+def _image_generation_error(e: Exception) -> JSONResponse:
+    """生图/改图接口的失败口径（两条路共用）。
+
+    既有口径不变：RuntimeError / ValueError 在这类接口上一直是 500 api_error。超时与上游
+    HTTP 错误过去会一路冒到 ASGI 层变成纯文本 500（生图是最慢、最容易撞上生成预算的一条
+    路径），现在按 classify_error 回：超时 504 timeout_error，HTTP 错误按状态码。
+    """
+    if isinstance(e, (RuntimeError, ValueError)):
+        return JSONResponse(status_code=500,
+            content={"error": {"message": str(e), "type": "api_error"}})
+    status, err_type, retry_after = classify_error(e)
+    headers = {"Retry-After": str(retry_after)} if retry_after else None
+    return JSONResponse(status_code=status,
+        content={"error": {"message": str(e), "type": err_type}}, headers=headers)
+
+
+def _image_missing_response(message: str) -> JSONResponse:
+    return JSONResponse(status_code=502,
+        content={"error": {"message": message, "type": "image_generation_failed"}})
+
+
+def _image_edit_attachments(value: str | list[str] | None) -> list[dict]:
+    """把 /images/edits 的 image 入参归一成上传用的附件描述（复用聊天路径的解析器）。
+
+    data URI 拆成 {data, mime}，http(s) URL 保留 {url, mime}（下载与 MIME sniff 在
+    file_upload 里做），其它形状一律 ValueError -> 400。绝不能「收下但不用」：那种情况下
+    上游收到的是纯文本，用户却会拿到一张「编辑」出来的新图，错误被藏起来。
+    """
+    if value is None:
+        return []
+    values = [value] if isinstance(value, str) else list(value)
+    attachments = []
+    for idx, item in enumerate(values):
+        att = _parse_image_url(item.strip(), idx) if isinstance(item, str) else None
+        if att is None:
+            raise ValueError(
+                "image must be an http(s) URL or a base64 data URI "
+                f"(index {idx}: {type(item).__name__})")
+        attachments.append(att)
+    return attachments
+
+
+_EDIT_FORM_FIELDS = ("prompt", "model", "size", "response_format")
+
+
+async def _read_image_edit_request(request: Request) -> tuple[ImageEditRequest, list[dict]]:
+    """解析 /images/edits 请求：JSON 与 multipart/form-data 两种入口都收。
+
+    OpenAI SDK 传参考图走 multipart（image 可重复，是文件），new-api 与 curl 更常用 JSON。
+    两条入口必须产出同一份附件描述，否则同一张图会走出两种行为。
+    """
+    ctype = (request.headers.get("content-type") or "").lower()
+    if ctype.startswith("multipart/form-data"):
+        form = await request.form()
+        fields = {}
+        for key in _EDIT_FORM_FIELDS:
+            value = form.get(key)
+            if isinstance(value, str) and value.strip():
+                fields[key] = value
+        raw_n = form.get("n")
+        if isinstance(raw_n, str) and raw_n.strip():
+            try:
+                fields["n"] = int(raw_n)
+            except ValueError as exc:
+                raise ValueError("n must be an integer") from exc
+        req = ImageEditRequest(**fields)
+        files: list[dict] = []
+        inline: list[str] = []
+        for key, item in form.multi_items():
+            if key not in ("image", "image[]"):     # image[] 是部分 SDK 的多图写法
+                continue
+            if isinstance(item, str):
+                inline.append(item)
+                continue
+            data = await item.read()
+            if not data:
+                raise ValueError("image file is empty")
+            files.append({
+                "data": data,
+                "filename": item.filename or f"image_{len(files)}",
+                "mime": item.content_type or "",
+            })
+        # 表单里也可能直接把 URL / data URI 当字符串传，与 JSON 走同一条解析。
+        return req, files + _image_edit_attachments(inline)
+    try:
+        body = await request.json()
+    except Exception as exc:    # 空 body / 非法 JSON
+        raise ValueError("request body must be a JSON object or multipart/form-data") from exc
+    if not isinstance(body, dict):
+        raise ValueError("request body must be a JSON object")
+    req = ImageEditRequest(**body)
+    return req, _image_edit_attachments(req.image)
+
+
 @router.post("/images/generations")
 async def images_generations(req: ImageGenerationRequest):
     """OpenAI 兼容的图片生成接口。靠 prompt 触发 Gemini Web 生图，
@@ -1323,30 +1442,59 @@ async def images_generations(req: ImageGenerationRequest):
     try:
         result = await gemini_client.generate(prompt, req.model or "gemini-pro")
     except GENERATION_ERRORS as e:
-        if isinstance(e, (RuntimeError, ValueError)):
-            # 既有口径不变：这两类在生图接口上一直是 500 api_error
-            return JSONResponse(status_code=500,
-                content={"error": {"message": str(e), "type": "api_error"}})
-        # 超时与上游 HTTP 错误过去不在这里，一路冒到 ASGI 层变成纯文本 500（生图是最慢、最容易
-        # 撞上生成预算的一条路径）。按 classify_error 回：超时 504 timeout_error，HTTP 错误按状态码。
-        status, err_type, retry_after = classify_error(e)
-        headers = {"Retry-After": str(retry_after)} if retry_after else None
-        return JSONResponse(status_code=status,
-            content={"error": {"message": str(e), "type": err_type}}, headers=headers)
+        return _image_generation_error(e)
 
     images = result.get("images") or []
     if not images:
-        return JSONResponse(status_code=502, content={"error": {
-            "message": "未生成图片。可能账号无生图权限（地区/年龄限制），或 prompt 未触发生图。",
-            "type": "image_generation_failed"}})
+        return _image_missing_response(
+            "未生成图片。可能账号无生图权限（地区/年龄限制），或 prompt 未触发生图。")
+    return _image_data_response(images, req.n, req.response_format)
 
-    n = max(1, min(req.n or 1, len(images)))
-    fmt = (req.response_format or "b64_json").lower()
-    data = []
-    for img in images[:n]:
-        if fmt == "url":
-            # 无本地存储时降级为 data URI（保证可用）
-            data.append(ImageData(url=f"data:{img['mime']};base64,{img['b64']}"))
-        else:
-            data.append(ImageData(b64_json=img["b64"]))
-    return ImageResponse(data=data)
+
+@router.post("/images/edits")
+async def images_edits(request: Request):
+    """OpenAI 兼容的图改图接口：把参考图与修改指令一起交给 Gemini Web。
+
+    与 /images/generations 共用同一套账号池、限流、failover 与失败口径；区别是请求里
+    必须带参考图（作为 attachments 上传），prompt 只描述「怎么改」。
+    """
+    try:
+        req, attachments = await _read_image_edit_request(request)
+    except ValidationError as e:
+        first = (e.errors() or [{}])[0]
+        loc = ".".join(str(part) for part in first.get("loc", ()) if part != "body")
+        detail = first.get("msg", "validation error")
+        return JSONResponse(status_code=400, content={"error": {
+            "message": f"invalid request: {loc}: {detail}" if loc else f"invalid request: {detail}",
+            "type": "invalid_request_error"}})
+    except ValueError as e:
+        return JSONResponse(status_code=400,
+            content={"error": {"message": str(e), "type": "invalid_request_error"}})
+
+    raw_prompt = (req.prompt or "").strip()
+    if not raw_prompt:
+        return JSONResponse(status_code=400,
+            content={"error": {"message": "prompt is required", "type": "invalid_request_error"}})
+    if not attachments:
+        return JSONResponse(status_code=400,
+            content={"error": {"message": "image is required", "type": "invalid_request_error"}})
+
+    # 没有明确的改图意图时补前缀，保证 Gemini 走「改这张图」而不是「另画一张」。
+    if is_image_edit_intent(raw_prompt):
+        prompt = raw_prompt
+    else:
+        prompt = f"Edit the provided image: {raw_prompt}"
+
+    requested_model = (req.model or "gemini-pro").strip() or "gemini-pro"
+    ensure_model_allowed(requested_model)
+    model = _resolve_model(requested_model)
+    try:
+        result = await gemini_client.generate(prompt, model, "", attachments)
+    except GENERATION_ERRORS as e:
+        return _image_generation_error(e)
+
+    images = result.get("images") or []
+    if not images:
+        return _image_missing_response(
+            "未生成图片。可能账号无改图权限（地区/年龄限制），或参考图未被上游接受。")
+    return _image_data_response(images, req.n, req.response_format)
