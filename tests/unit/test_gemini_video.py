@@ -594,3 +594,21 @@ def test_finalize_stream_returns_pending_note_when_video_never_arrives():
                                                 "生成一个小视频", _STATUS_TEXT))
     assert final["videos"] == []
     assert final["text"] == _STATUS_TEXT
+
+
+def test_video_wait_budget_follows_video_timeout_not_a_stale_pool_default():
+    """`/v1/videos` 走账号池，池里的默认 timeout 必须等于 VIDEO_TIMEOUT。
+
+    2026-12-14 真机（thntime.fun，图生视频 data URI）：建任务 200、参考图上传成功，
+    但任务在第 606 秒被记成 failed(timeout)，上游其实还在生成。原因是 account_pool
+    这一层的默认值写死 600，而 `/v1/videos` 不显式传 timeout，于是 12-09「视频等待
+    抬到 900 秒」只在聊天路径（gemini_client 内部）生效。
+    """
+    import inspect
+
+    from app.core.account_pool import account_pool as pool
+    from app.core.gemini_client import VIDEO_TIMEOUT
+
+    default = inspect.signature(pool.generate_video).parameters["timeout"].default
+    assert default == VIDEO_TIMEOUT, "账号池的视频默认等待又和 VIDEO_TIMEOUT 脱钩了"
+    assert default >= 900

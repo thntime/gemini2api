@@ -927,6 +927,10 @@ _BUILTIN_REFUSAL_REPLIES = (
     "我无法提供这方面的帮助，因为我只是一个语言模型。",
     "我只是一个语言模型，无法提供这方面的帮助。",
     "身为一个语言模型，我没办法提供这方面的帮助。",
+    # 真机样本（thntime.fun，2026-12-14 22:56，/v1/videos 带 input_reference 的图生视频）：
+    # 上游没有生成视频，正文只有这一句；过去它不在表里，轮询白等到 600 秒才报 timeout，
+    # 而同一时段另一条同形状的图生视频请求 76 秒就出片了（说明是谷歌侧的偶发拒答）。
+    "我是一个语言模型，在这方面帮不上忙。",
     "I'm just a language model, so I can't help you with that.",
     "I'm a language model and don't have the capacity to help with that.",
     "I'm not able to help with that, as I'm only a language model.",

@@ -638,10 +638,14 @@ REFUSAL = "我只是一个语言模型，无法提供这方面的帮助。"
     "由于程序代码的局限，我没法办到。",
     "我无法提供这方面的帮助，因为我只是一个语言模型。",
     REFUSAL,
+    # 真机样本（2026-12-14 22:56，thntime.fun 的图生视频）：整段正文就这一句。
+    # 它过去不在表里，视频请求白等 600 秒才判 timeout。
+    "我是一个语言模型，在这方面帮不上忙。",
     "I'm just a language model, so I can't help you with that.",
     "I\u2019m just a language model, so I can\u2019t help you with that.",   # 弯引号
     "  i'm a language model and don't have the capacity to help with that.\n",
-], ids=["zh-code-limits", "zh-cannot-help", "zh-only-a-model", "en", "en-curly-quotes", "en-case-ws"])
+], ids=["zh-code-limits", "zh-cannot-help", "zh-only-a-model", "zh-cannot-help-20261214",
+        "en", "en-curly-quotes", "en-case-ws"])
 def test_builtin_refusals_are_recognised_as_their_own_kind(text):
     assert gc.failure_reply_kind(text, [], "hi") == gc.REFUSAL_REPLY
     assert gc.is_generic_failure_reply(text, [], "hi") is True
@@ -775,4 +779,3 @@ def test_an_operator_configured_refusal_counts_as_a_failure_reply(monkeypatch):
     """GEMINI_FAILURE_REPLIES 里追加的一律按失败套话处理（计入熔断），哪怕它也在内置拒答表里。"""
     monkeypatch.setattr(gc.settings, "gemini_failure_replies", REFUSAL)
     assert gc.failure_reply_kind(REFUSAL, [], "hi") == gc.FAILURE_REPLY
-

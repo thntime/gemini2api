@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from app.core.gemini_client import (
     GeminiFailureReply, GeminiRefusalReply, GeminiWebClient, GenerationStalled, GenerationTimedOut,
     HTTPStatusError, ModelUnavailable, NO_HEALTHY_ACCOUNT_MSG, BOUND_ACCOUNT_UNAVAILABLE_MSG, PinnedAccountUnavailable,
-    PUBLIC_MODELS, is_timeout_error, managed_cid_of, model_family, route_model,
+    PUBLIC_MODELS, VIDEO_TIMEOUT, is_timeout_error, managed_cid_of, model_family, route_model,
 )
 from app.core import keepalive_modes
 from app.core.managed_chats import managed_chats
@@ -1596,12 +1596,16 @@ class AccountPool:
                     await self.release(account, success=False)
 
     async def generate_video(self, prompt: str, model: str, aspect: int = 1,
-                             poll_interval: float = 10, timeout: float = 600,
+                             poll_interval: float = 10, timeout: float = VIDEO_TIMEOUT,
                              attachments: list | None = None) -> dict:
         """Generate one video on the selected account, with the same failover rules.
 
         attachments 是图生视频的首帧/参考图（与聊天路径同一套结构），透传给账号客户端；
         上传要账号的 Cookie 与 push_id，所以只能在这一层往下传。
+
+        timeout 直接取 gemini_client 的 VIDEO_TIMEOUT：这一层过去写死 600，/v1/videos 又没
+        显式传，于是「视频等待抬到 900 秒」只在聊天路径生效，任务在 600 秒就被判超时
+        （2026-12-14 真机：上游还在生成，任务已 failed(timeout)）。
 
         A video job is long (typically 1-2 minutes), so it holds the account's
         concurrency slot until the MP4 is downloaded. Gemini Web itself rejects
